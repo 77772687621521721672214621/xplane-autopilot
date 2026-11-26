@@ -1,0 +1,7 @@
+# PyTorch is NOT listed here on purpose: the build must match the GPU.
+#   Tesla P100 (Pascal): pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cu126
+#   (2.14 is the last release with Pascal wheels)  ->  scripts/install_p100.sh
+#   Newer GPUs / CPU-only: see https://pytorch.org/get-started/locally/
+gymnasium>=0.29,<2
+numpy>=1.24
+# The TUI and the LLM agent use only the Python standard library.

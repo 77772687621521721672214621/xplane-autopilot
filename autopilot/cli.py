@@ -1,0 +1,76 @@
+"""
+cli.py
+======
+Единая точка входа:   python -m autopilot <команда> [опции]
+
+  tui     консольный интерфейс (по умолчанию)
+  web     локальный веб-пульт управления (http://127.0.0.1:8080)
+  train   обучение PPO без UI (все флаги: python -m autopilot train -h)
+  eval    оценка чекпоинта на наборе целевых сценариев
+  mission единый диспетчер миссии (Goal -> ILS -> Rollout, симулятор и X-Plane 11)
+  bench   стресс-бенчмарк посадки: PPO против классического PID-регулятора
+  bridge  UDP-мост к X-Plane 11 (по умолчанию только чтение --shadow)
+  agent   супервайзер на локальной LLM (Ollama / llama.cpp, по умолчанию dry-run)
+  check   проверка PyTorch / CUDA / Tesla P100 перед обучением
+  test    прогон всех модульных тестов
+  sim     быстрый дымовой тест физики и среды
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+USAGE = __doc__
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd = argv[0] if argv and not argv[0].startswith("-") else "tui"
+    rest = argv[1:] if argv and not argv[0].startswith("-") else argv
+
+    if cmd in ("-h", "--help", "help") or (argv and argv[0] in ("-h", "--help")):
+        print(USAGE)
+        return
+    if cmd == "tui":
+        from .ui.tui import main as tui_main
+        tui_main(rest)
+    elif cmd == "web":
+        from .ui.web import main as web_main
+        web_main(rest)
+    elif cmd == "train":
+        from .rl.config import build_parser
+        args = build_parser().parse_args(rest)
+        from .core import run_training
+        run_training(args)
+    elif cmd == "eval":
+        from .rl.evaluate import main as eval_main
+        eval_main(rest)
+    elif cmd == "mission":
+        from .bridge.mission import main as mission_main
+        mission_main(rest)
+    elif cmd in ("bench", "benchmark"):
+        from .rl.benchmark import main as bench_main
+        bench_main(rest)
+    elif cmd == "bridge":
+        from .bridge.xplane import main as bridge_main
+        bridge_main(rest)
+    elif cmd == "check":
+        from .check import run_checks
+        sys.exit(run_checks())
+    elif cmd == "agent":
+        from .agent.supervisor import main as agent_main
+        agent_main(rest)
+    elif cmd == "test":
+        import unittest
+        root = Path(__file__).resolve().parents[1]
+        suite = unittest.defaultTestLoader.discover(str(root / "tests"), top_level_dir=str(root))
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        sys.exit(0 if result.wasSuccessful() else 1)
+    elif cmd == "sim":
+        import runpy
+        runpy.run_module("autopilot.sim.flight_env", run_name="__main__")
+    else:
+        print(f"unknown command: {cmd}\n{USAGE}")
+        sys.exit(2)

@@ -1,0 +1,9 @@
+runs/*
+!runs/.gitkeep
+backups/
+.venv/
+__pycache__/
+*.pyc
+*.pt
+*.log
+.pytest_cache/

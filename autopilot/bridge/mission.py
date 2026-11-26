@@ -1,0 +1,458 @@
+"""
+mission.py
+==========
+Единый диспетчер миссии (Phase / Mission Manager): связывает маршрутную политику (`goal`, 24 признака)
+и посадочную политику (`ils`, 28 признаков — или резервный PID-пилот при отсутствии ILS-чекпоинта),
+включая плавное смешивание рулей, уход на второй круг (Go-Around) и фазу пробега по ВПП (Rollout).
+
+Работает в двух режимах:
+    1) Встроенный 6-DoF симулятор (`simulate_mission_trajectory`) для проверки и визуализации Replay в Web UI;
+    2) Живой UDP-мост к X-Plane 11 (`run_xplane_mission`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+
+from ..check import configure_fp32_eager
+from ..rl.benchmark import PIDILSPilot
+from ..rl.policy import ActorCriticNet
+from ..sim.dynamics import DEG, I_E, I_H, I_N, I_PHI, I_PSI, I_THETA, I_U
+from ..sim.goal_env import build_goal_observation, wrap_pi
+from ..sim.ils_env import (
+    GS_FULL_SCALE_RAD,
+    GS_TAN,
+    ILS_OBS_DIM,
+    ILSEnvConfig,
+    ILSFlightEnv,
+    LOC_ANT_N_M,
+    LOC_FULL_SCALE_RAD,
+    RWY_HALF_WIDTH_M,
+    TDZ_N_M,
+)
+from .xplane import XPlaneUDPClient, check_safety_envelope, xplane_raw_to_si
+
+
+class MissionPhase(str, Enum):
+    CRUISE = "CRUISE"
+    ILS_APPROACH = "ILS_APPROACH"
+    FLARE = "FLARE"
+    ROLLOUT = "ROLLOUT"
+    GO_AROUND = "GO_AROUND"
+    LANDED = "LANDED"
+
+
+@dataclass
+class MissionConfig:
+    rwy_heading_deg: float = 0.0
+    rwy_elev_m: float = 0.0
+    capture_dist_m: float = 4500.0
+    capture_loc_dot: float = 0.8
+    capture_hdg_deg: float = 45.0
+    blend_steps: int = 20               # 0.8 с плавного кросс-блендинга при смене политики
+    cruise_alt_m: float = 260.0
+    cruise_ias_ms: float = 45.0
+    approach_ias_ms: float = 42.0
+    touchdown_ias_ms: float = 36.0
+    go_around_alt_m: float = 280.0
+    enable_go_around: bool = True
+
+
+def compute_ils_geometry_scalar(n_pos: float, e_pos: float, h: float, rwy_elev: float = 0.0) -> Tuple[float, float, float, float, float]:
+    """Возвращает (dist_thr, dist_tdz, h_gs, gs_err, loc_dot, gs_dot) в локальных координатах ВПП."""
+    agl = h - rwy_elev
+    dist_thr = -n_pos
+    dist_tdz = TDZ_N_M - n_pos
+    dist_loc = max(LOC_ANT_N_M - n_pos, 300.0)
+    h_gs = rwy_elev + max(dist_tdz, 0.0) * GS_TAN
+    gs_err = h - h_gs
+    loc_dot = max(-2.0, min(2.0, math.atan2(e_pos, dist_loc) / LOC_FULL_SCALE_RAD))
+    gs_dot = max(-2.0, min(2.0, math.atan2(gs_err, max(dist_tdz, 150.0)) / GS_FULL_SCALE_RAD))
+    return dist_thr, h_gs, gs_err, loc_dot, gs_dot
+
+
+def build_ils_obs_scalar(
+    si: Dict[str, Any],
+    n_pos: float,
+    e_pos: float,
+    rwy_hdg_rad: float,
+    rwy_elev_m: float,
+    v_approach: float,
+    v_touchdown: float,
+    on_ground: bool,
+    dev: torch.device,
+) -> torch.Tensor:
+    """Собирает 28-мерный вектор наблюдения для ILS-политики из словаря СИ-телеметрии."""
+    agl = max(0.0, float(si["h"]) - rwy_elev_m)
+    dist_tdz = TDZ_N_M - n_pos
+    _, _, gs_err, loc_dot, gs_dot = compute_ils_geometry_scalar(n_pos, e_pos, float(si["h"]), rwy_elev_m)
+    hdg_err = ((rwy_hdg_rad - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
+    in_flare = (not on_ground) and (agl <= 20.0)
+    v_tgt = 0.0 if on_ground else (v_touchdown if in_flare else v_approach)
+    ctrl = si["ctrl"]
+    vec = [
+        loc_dot,
+        gs_dot,
+        max(-2.0, min(2.0, e_pos / 200.0)),
+        max(-2.0, min(2.0, gs_err / 50.0)),
+        max(-0.5, min(3.0, dist_tdz / 2000.0)),
+        max(0.0, min(3.0, agl / 200.0)),
+        max(-3.0, min(3.0, (float(si["ias"]) - v_tgt) / 10.0)),
+        max(-2.0, min(2.0, float(si["vz"]) / 10.0)),
+        max(-math.pi, min(math.pi, float(si["phi"]))),
+        max(-math.pi / 2, min(math.pi / 2, float(si["theta"]))),
+        float(si["beta"]),
+        max(-2.0, min(2.0, float(si["p"]))),
+        max(-2.0, min(2.0, float(si["q"]))),
+        max(-2.0, min(2.0, float(si["r"]))),
+        math.sin(hdg_err),
+        math.cos(hdg_err),
+        hdg_err / math.pi,
+        (float(si["ias"]) - 42.0) / 20.0,
+        (v_tgt - 42.0) / 20.0,
+        1.0 if in_flare else 0.0,
+        1.0, 1.0, 1.0, 1.0,
+        max(-1.0, min(1.0, float(ctrl[0]))),
+        max(-1.0, min(1.0, float(ctrl[1]))),
+        max(-1.0, min(1.0, float(ctrl[2]))),
+        max(-1.0, min(1.0, float(ctrl[3]))),
+    ]
+    return torch.tensor(vec, dtype=torch.float32, device=dev)
+
+
+class MissionPilot:
+    """Конечный автомат диспетчера миссии: Route (Goal) -> ILS -> Flare -> Rollout -> Go-Around."""
+
+    def __init__(
+        self,
+        goal_policy: Optional[ActorCriticNet],
+        ils_policy: Optional[ActorCriticNet],
+        cfg: Optional[MissionConfig] = None,
+        device: Optional[torch.device] = None,
+    ) -> None:
+        self.cfg = cfg if cfg is not None else MissionConfig()
+        self.dev = device or torch.device("cpu")
+        self.goal_policy = goal_policy
+        self.ils_policy = ils_policy
+        self.phase = MissionPhase.CRUISE
+        self.blend_left = 0
+        self.prev_cmd = [0.0, 0.0, 0.0, 0.0]
+        self.go_around_count = 0
+
+    def update_phase(self, n_pos: float, e_pos: float, h: float, psi: float, phi: float, ias: float, on_ground: bool) -> MissionPhase:
+        c = self.cfg
+        rwy_rad = c.rwy_heading_deg * DEG
+        agl = h - c.rwy_elev_m
+        dist_thr, _, gs_err, loc_dot, gs_dot = compute_ils_geometry_scalar(n_pos, e_pos, h, c.rwy_elev_m)
+        hdg_err_deg = abs((((rwy_rad - psi + math.pi) % (2.0 * math.pi)) - math.pi) / DEG)
+
+        prev = self.phase
+        if on_ground or (self.phase in (MissionPhase.ROLLOUT, MissionPhase.LANDED) and agl <= 1.0):
+            self.phase = MissionPhase.LANDED if ias <= 5.0 else MissionPhase.ROLLOUT
+        elif self.phase in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE):
+            # Проверка критериев ухода на второй круг при сильном отклонении в ближней зоне
+            if c.enable_go_around and agl < 90.0 and dist_thr < 1500.0 and (abs(loc_dot) > 1.45 or abs(gs_dot) > 1.45 or abs(phi / DEG) > 35.0):
+                self.phase = MissionPhase.GO_AROUND
+                self.go_around_count += 1
+            elif agl <= 20.0:
+                self.phase = MissionPhase.FLARE
+            else:
+                self.phase = MissionPhase.ILS_APPROACH
+        elif self.phase == MissionPhase.GO_AROUND:
+            if agl >= c.go_around_alt_m - 25.0 and dist_thr > 1500.0 and abs(loc_dot) < c.capture_loc_dot:
+                self.phase = MissionPhase.ILS_APPROACH
+        else:
+            # Перехват лучей ILS из маршрутного полёта
+            if -50.0 <= dist_thr <= c.capture_dist_m and abs(loc_dot) <= c.capture_loc_dot and hdg_err_deg <= c.capture_hdg_deg:
+                self.phase = MissionPhase.ILS_APPROACH
+
+        if self.phase != prev and (
+            (prev in (MissionPhase.CRUISE, MissionPhase.GO_AROUND) and self.phase == MissionPhase.ILS_APPROACH)
+            or (prev in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE) and self.phase == MissionPhase.GO_AROUND)
+        ):
+            self.blend_left = c.blend_steps
+        return self.phase
+
+    def _goal_action(self, si: Dict[str, Any], h_t: float, v_t: float, psi_t: float) -> List[float]:
+        if self.goal_policy is None:
+            return list(self.prev_cmd)
+        obs = build_goal_observation(
+            torch.tensor(si["h"], dtype=torch.float32, device=self.dev),
+            torch.tensor(si["ias"], dtype=torch.float32, device=self.dev),
+            torch.tensor(si["vz"], dtype=torch.float32, device=self.dev),
+            torch.tensor(si["phi"], dtype=torch.float32, device=self.dev),
+            torch.tensor(si["theta"], dtype=torch.float32, device=self.dev),
+            torch.tensor(si["p"], dtype=torch.float32, device=self.dev),
+            torch.tensor(si["q"], dtype=torch.float32, device=self.dev),
+            torch.tensor(si["r"], dtype=torch.float32, device=self.dev),
+            torch.tensor(si["beta"], dtype=torch.float32, device=self.dev),
+            torch.tensor(si["psi"], dtype=torch.float32, device=self.dev),
+            torch.tensor(h_t, dtype=torch.float32, device=self.dev),
+            torch.tensor(v_t, dtype=torch.float32, device=self.dev),
+            torch.tensor(psi_t, dtype=torch.float32, device=self.dev),
+            torch.tensor(1.0, dtype=torch.float32, device=self.dev),
+            torch.tensor(1.0, dtype=torch.float32, device=self.dev),
+            torch.tensor(1.0, dtype=torch.float32, device=self.dev),
+            torch.tensor(si["ctrl"], dtype=torch.float32, device=self.dev),
+        )
+        return self.goal_policy.get_deterministic_action(obs).cpu().tolist()
+
+    def step_command(
+        self,
+        si: Dict[str, Any],
+        n_pos: float,
+        e_pos: float,
+        on_ground: bool,
+        fallback_pid_act: Optional[List[float]] = None,
+    ) -> Tuple[List[float], MissionPhase]:
+        phase = self.update_phase(n_pos, e_pos, float(si["h"]), float(si["psi"]), float(si["phi"]), float(si["ias"]), on_ground)
+        c = self.cfg
+        rwy_rad = c.rwy_heading_deg * DEG
+
+        if phase in (MissionPhase.CRUISE, MissionPhase.GO_AROUND):
+            if phase == MissionPhase.GO_AROUND:
+                h_t, v_t, psi_t = c.rwy_elev_m + c.go_around_alt_m, 50.0, rwy_rad
+            else:
+                # Выводим на точку входа в створ (-3500 м по N, ось E=0)
+                lead_n = -min(3500.0, max(500.0, -n_pos * 0.4))
+                psi_t = math.atan2(-e_pos, max(300.0, lead_n - n_pos)) + rwy_rad
+                h_t = c.rwy_elev_m + max(150.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN))
+                v_t = c.cruise_ias_ms
+            raw_act = self._goal_action(si, h_t, v_t, psi_t)
+        elif self.ils_policy is not None:
+            obs = build_ils_obs_scalar(si, n_pos, e_pos, rwy_rad, c.rwy_elev_m, c.approach_ias_ms, c.touchdown_ias_ms, on_ground, self.dev)
+            raw_act = self.ils_policy.get_deterministic_action(obs).cpu().tolist()
+        elif fallback_pid_act is not None:
+            raw_act = list(fallback_pid_act)
+        else:
+            raw_act = self._goal_action(si, c.rwy_elev_m + max(0.0, (TDZ_N_M - n_pos) * GS_TAN), c.approach_ias_ms, rwy_rad)
+
+        if self.blend_left > 0:
+            alpha = 1.0 - (self.blend_left - 1) / max(1, c.blend_steps)
+            act = [(1.0 - alpha) * p + alpha * cur for p, cur in zip(self.prev_cmd, raw_act)]
+            self.blend_left -= 1
+        else:
+            act = raw_act
+        self.prev_cmd = list(act)
+        return act, phase
+
+
+@torch.no_grad()
+def simulate_mission_trajectory(
+    goal_ckpt: Optional[str] = None,
+    ils_ckpt: Optional[str] = None,
+    dist_m: float = 4800.0,
+    lat_m: float = 220.0,
+    hdg_deg: float = -25.0,
+    crosswind_ms: float = 5.0,
+    perturbed: bool = True,
+    device: Optional[str] = None,
+    seed: int = 1234,
+) -> Dict[str, Any]:
+    """Прогоняет 1 полный полёт миссии (Маршрут -> Захват ILS -> Глиссада -> Выравнивание -> Пробег) и возвращает JSON для Web Replay."""
+    configure_fp32_eager()
+    dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
+    goal_net = ActorCriticNet.from_checkpoint(goal_ckpt, dev) if goal_ckpt else None
+    ils_net = ActorCriticNet.from_checkpoint(ils_ckpt, dev) if ils_ckpt else None
+
+    env = ILSFlightEnv(ILSEnvConfig(num_envs=1, device=str(dev), max_episode_steps=2000, use_cuda_graph=False), seed=seed)
+    pid_fallback = PIDILSPilot(1, dev, dt=env.dt)
+    h_start = max(240.0, (dist_m + TDZ_N_M) * GS_TAN + 20.0)
+    env.reset_ils_scenario(dist_m=dist_m, lat_m=lat_m, gs_off_m=20.0, hdg_deg=hdg_deg, ias_ms=46.0, flare=True, seed=seed)
+    env.dyn.state[0, I_H] = h_start
+    if perturbed:
+        env.dyn.wind_mean[0, 1] = float(crosswind_ms)
+        env.dyn.gust_sigma[0, :] = 0.8
+
+    pilot = MissionPilot(goal_net, ils_net, MissionConfig(cruise_alt_m=h_start), device=dev)
+
+    t_s, n_m, e_m, h_m, h_gs_m = [], [], [], [], []
+    loc_dots, gs_dots, ias_ms, vz_ms, phi_deg, theta_deg = [], [], [], [], [], []
+    elev, ail, rud, thr, phases = [], [], [], [], []
+
+    terminated, truncated, success = False, False, False
+    for step in range(env.cfg.max_episode_steps):
+        tel = env.dyn.telemetry()
+        s = env.dyn.state
+        ctrl = env.dyn.current_action()[0].cpu().tolist()
+        si = {
+            "h": float(tel["h"][0]), "ias": float(tel["ias"][0]), "vz": float(tel["vz"][0]),
+            "phi": float(tel["phi"][0]), "theta": float(tel["theta"][0]),
+            "p": float(tel["p"][0]), "q": float(tel["q"][0]), "r": float(tel["r"][0]),
+            "beta": float(tel["beta"][0]), "psi": float(tel["psi"][0]),
+            "ctrl": [ctrl[0], ctrl[1], ctrl[2], 2.0 * ctrl[3] - 1.0],
+        }
+        np0, ep0 = float(s[0, I_N]), float(s[0, I_E])
+        pid_act = pid_fallback.act(env)[0].cpu().tolist() if ils_net is None else None
+        cmd, phase = pilot.step_command(si, np0, ep0, bool(env.on_ground[0]), fallback_pid_act=pid_act)
+
+        _, h_gs0, _, loc0, gs0 = compute_ils_geometry_scalar(np0, ep0, si["h"])
+        t_s.append(round(step * env.dt, 2))
+        n_m.append(round(np0, 2))
+        e_m.append(round(ep0, 2))
+        h_m.append(round(si["h"], 2))
+        h_gs_m.append(round(h_gs0, 2))
+        loc_dots.append(round(loc0, 3))
+        gs_dots.append(round(gs0, 3))
+        ias_ms.append(round(si["ias"], 2))
+        vz_ms.append(round(si["vz"], 2))
+        phi_deg.append(round(si["phi"] / DEG, 2))
+        theta_deg.append(round(si["theta"] / DEG, 2))
+        elev.append(round(cmd[0], 3))
+        ail.append(round(cmd[1], 3))
+        rud.append(round(cmd[2], 3))
+        thr.append(round(0.5 * (cmd[3] + 1.0), 3))
+        phases.append(phase.value)
+
+        _, _, term, trunc, info = env.step(torch.tensor([cmd], dtype=torch.float32, device=dev))
+        if bool(term[0]) or bool(trunc[0]):
+            terminated = bool(term[0])
+            truncated = bool(trunc[0])
+            if info["episode_ids"].numel():
+                success = bool(info["episode_success"][0].item() > 0.5)
+            break
+
+    td_rec = bool(env.td_recorded[0].item())
+    return {
+        "mode": "mission_ppo_ils" if (goal_net and ils_net) else ("mission_ppo_pid" if goal_net else "pid_ils"),
+        "goal": {"dist_m": dist_m, "lat_m": lat_m, "hdg_deg": hdg_deg, "crosswind_ms": crosswind_ms, "perturbed": perturbed},
+        "dt_s": round(env.dt, 4),
+        "steps": len(t_s),
+        "terminated": terminated,
+        "truncated": truncated,
+        "success": success,
+        "go_arounds": pilot.go_around_count,
+        "touchdown": {
+            "recorded": td_rec,
+            "vz_ms": round(float(env.td_vz[0]), 2) if td_rec else None,
+            "lat_err_m": round(float(env.td_lat[0]), 2) if td_rec else None,
+            "dist_err_m": round(float(env.td_dist_err[0]), 1) if td_rec else None,
+            "hdg_err_deg": round(float(env.td_hdg_deg[0]), 2) if td_rec else None,
+        },
+        "final_phase": phases[-1] if phases else "CRUISE",
+        "final_ias_ms": ias_ms[-1] if ias_ms else 0.0,
+        "final_lat_err_m": e_m[-1] if e_m else 0.0,
+        "series": {
+            "t_s": t_s, "n_m": n_m, "e_m": e_m, "h_m": h_m, "h_gs_m": h_gs_m,
+            "loc_dot": loc_dots, "gs_dot": gs_dots,
+            "ias_ms": ias_ms, "vz_ms": vz_ms, "phi_deg": phi_deg, "theta_deg": theta_deg,
+            "elev": elev, "ail": ail, "rud": rud, "thr": thr, "phase": phases,
+        },
+    }
+
+
+def run_xplane_mission(
+    goal_ckpt: str,
+    ils_ckpt: Optional[str],
+    host: str = "127.0.0.1",
+    port: int = 49000,
+    local_port: int = 49005,
+    hz: int = 25,
+    shadow: bool = True,
+    rwy_n: float = 0.0,
+    rwy_e: float = 0.0,
+    rwy_elev_m: float = 0.0,
+    rwy_hdg_deg: float = 0.0,
+    device: Optional[str] = None,
+    max_steps: int = 0,
+) -> None:
+    """Подключает единого диспетчера миссии к X-Plane 11 по UDP (RREF/DREF)."""
+    configure_fp32_eager()
+    dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
+    goal_net = ActorCriticNet.from_checkpoint(goal_ckpt, dev)
+    ils_net = ActorCriticNet.from_checkpoint(ils_ckpt, dev) if ils_ckpt else None
+    client = XPlaneUDPClient(host, port, local_port)
+    client.subscribe(hz)
+    pilot = MissionPilot(goal_net, ils_net, MissionConfig(rwy_heading_deg=rwy_hdg_deg, rwy_elev_m=rwy_elev_m), device=dev)
+
+    dt = 1.0 / max(1, hz)
+    rwy_rad = rwy_hdg_deg * DEG
+    print(f"[mission] X-Plane {host}:{port} | shadow={shadow} | rwy=({rwy_n:.0f},{rwy_e:.0f}) hdg={rwy_hdg_deg:.0f}°", flush=True)
+    if not shadow:
+        client.set_override(True)
+    step = 0
+    try:
+        while not max_steps or step < max_steps:
+            t0 = time.time()
+            raw = client.poll()
+            if not client.ready():
+                time.sleep(dt)
+                continue
+            si = xplane_raw_to_si(raw)
+            # X-Plane OpenGL: local_x = East (+), local_z = South (+) => North = -local_z
+            n_world = -float(raw.get("local_z", 0.0))
+            e_world = float(raw.get("local_x", 0.0))
+            dn, de = n_world - rwy_n, e_world - rwy_e
+            n_pos = dn * math.cos(rwy_rad) + de * math.sin(rwy_rad)
+            e_pos = -dn * math.sin(rwy_rad) + de * math.cos(rwy_rad)
+            on_ground = (si["h"] - rwy_elev_m) <= 0.6
+
+            reason = check_safety_envelope(si, min_h=-5.0 if pilot.phase in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE, MissionPhase.ROLLOUT) else 50.0)
+            if reason and not shadow:
+                print(f"[mission] АВАРИЙНЫЙ СБРОС override: {reason}", flush=True)
+                client.set_override(False)
+                break
+
+            cmd, phase = pilot.step_command(si, n_pos, e_pos, on_ground)
+            if not shadow:
+                client.send_controls(cmd[0], cmd[1], cmd[2], cmd[3])
+            if step % max(1, hz) == 0:
+                print(f"[mission:{phase.value}] agl={si['h']-rwy_elev_m:5.1f}м N={n_pos:6.0f}м E={e_pos:+5.1f}м ias={si['ias']:4.1f}м/с", flush=True)
+            step += 1
+            slp = dt - (time.time() - t0)
+            if slp > 0:
+                time.sleep(slp)
+    except KeyboardInterrupt:
+        print("\n[mission] остановлено оператором.", flush=True)
+    finally:
+        client.close()
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    ap = argparse.ArgumentParser(prog="autopilot mission", description="Единый автопилот миссии (Маршрут Goal -> ILS -> Посадка и пробег).")
+    ap.add_argument("--goal-checkpoint", default=None, help="Чекпоинт goal-политики (24 признака)")
+    ap.add_argument("--ils-checkpoint", default=None, help="Чекпоинт ils-политики (28 признаков; если нет — резервный PID)")
+    ap.add_argument("--xplane", action="store_true", help="Подключиться к X-Plane 11 по UDP (иначе автономный прогон симулятора)")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=49000)
+    ap.add_argument("--local-port", type=int, default=49005)
+    ap.add_argument("--hz", type=int, default=25)
+    ap.add_argument("--control", action="store_true", help="Активное управление X-Plane (иначе только --shadow)")
+    ap.add_argument("--dist", type=float, default=4800.0)
+    ap.add_argument("--lat", type=float, default=220.0)
+    ap.add_argument("--hdg", type=float, default=-25.0)
+    ap.add_argument("--crosswind", type=float, default=5.0)
+    ap.add_argument("--device", default=None)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--json-out", default=None, help="Сохранить полную траекторию миссии в JSON-файл")
+    args = ap.parse_args(argv)
+
+    if args.xplane:
+        if not args.goal_checkpoint:
+            raise ValueError("--goal-checkpoint is required with --xplane")
+        run_xplane_mission(args.goal_checkpoint, args.ils_checkpoint, host=args.host, port=args.port,
+                           local_port=args.local_port, hz=args.hz, shadow=not args.control, device=args.device)
+        return
+
+    res = simulate_mission_trajectory(
+        goal_ckpt=args.goal_checkpoint, ils_ckpt=args.ils_checkpoint,
+        dist_m=args.dist, lat_m=args.lat, hdg_deg=args.hdg, crosswind_ms=args.crosswind, device=args.device,
+    )
+    if args.json_out:
+        from pathlib import Path
+        Path(args.json_out).write_text(json.dumps(res, ensure_ascii=False, allow_nan=False))
+    elif args.json:
+        print(json.dumps(res, ensure_ascii=False, allow_nan=False))
+    else:
+        td = res["touchdown"]
+        print(f"[mission:{res['mode']}] phase={res['final_phase']} success={res['success']} steps={res['steps']} "
+              f"go_arounds={res['go_arounds']} td_vz={td['vz_ms']}м/с td_lat={td['lat_err_m']}м "
+              f"td_dist={td['dist_err_m']}м final_ias={res['final_ias_ms']}м/с")
