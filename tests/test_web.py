@@ -392,5 +392,99 @@ class GpuPollerTests(unittest.TestCase):
         self.assertTrue(captured.get("stopped") and captured.get("closed"))
 
 
+class ForecastRewardsTests(unittest.TestCase):
+    def test_over_penalized_regression_rebalances_instead_of_escalating(self):
+        from autopilot.rl.forecast import forecast_rewards
+
+        weights = {
+            "w_alt": 1.0, "w_spd": 0.5, "w_hdg": 2.5, "w_progress": 8.0, "w_goal_bonus": 1.2,
+            "w_beta": 10.0, "w_rud": 2.0, "w_cross": 2.5, "w_roll_rate": 3.0, "w_smooth": 1.5,
+            "w_success_bonus": 120.0, "survival_bonus": 0.25,
+        }
+        trains = [{
+            "reward_terms": {
+                "survive": 0.25, "track": -3.5, "progress": 0.02, "goal_bonus": 0.16,
+                "sideslip": -0.5, "rudder": -1.0, "cross": -0.5, "roll_rate": -0.68, "smooth": -0.8,
+            },
+            "ep_length": 135.0, "alt_err_m": 29.0, "spd_err_ms": 5.7, "hdg_err_deg": 42.0,
+        } for _ in range(30)]
+        evals = [
+            {"score": 0.597, "results": {"1": {"success": 0.7, "survival": 1.0}}},
+            {"score": 0.434, "results": {"1": {"success": 0.6, "survival": 0.9}, "5": {"success": 0.06, "survival": 0.55}}},
+        ]
+        changes = [{"accepted": True, "kind": "reward", "name": "w_beta", "old": 5.0, "applied": 10.0}]
+
+        res = forecast_rewards("stage5_test", weights, trains, evals, changes)
+        fc = res["forecast"]
+        self.assertTrue(fc["over_penalized"])
+        self.assertTrue(fc["regression_detected"])
+        self.assertGreater(fc["predicted_net_step_reward"], fc["net_step_reward"])
+
+        by_name = {s["name"]: s for s in res["suggestions"]}
+        self.assertIn("survival_bonus", by_name)
+        self.assertGreater(by_name["survival_bonus"]["suggested"], weights["survival_bonus"])
+        for s in res["suggestions"]:
+            if s["name"] != "survival_bonus":
+                self.assertLess(s["suggested"], s["current"])
+
+    def test_axis_specific_and_weight_invariant(self):
+        from autopilot.rl.forecast import forecast_rewards
+
+        weights = {
+            "w_alt": 1.0, "w_spd": 0.5, "w_hdg": 2.0, "w_progress": 10.0, "w_goal_bonus": 1.0,
+            "w_beta": 8.0, "w_rud": 1.0, "w_cross": 1.0, "w_roll_rate": 1.0, "w_smooth": 0.5,
+            "w_success_bonus": 100.0, "survival_bonus": 0.3,
+        }
+        # При w_beta=8.0 взвешенный sideslip=-0.04 означает raw_beta2=0.005 — ниже порога 0.0049? (0.04/8=0.005 > 0.0049, возьмём -0.02 -> 0.0025)
+        trains = [{
+            "reward_terms": {
+                "survive": 0.3, "track": -0.6, "progress": 0.15, "goal_bonus": 0.4,
+                "sideslip": -0.02, "rudder": -0.004, "cross": -0.004, "roll_rate": -0.01, "smooth": -0.01,
+            },
+            "ep_length": 500.0, "alt_err_m": 25.0, "spd_err_ms": 1.5, "hdg_err_deg": 3.0,
+        } for _ in range(20)]
+        evals = [{"score": 0.68, "results": {
+            "1": {"success": 0.72, "survival": 1.0, "alt_err_m": 22.0, "spd_err_ms": 1.4, "hdg_err_deg": 3.1},
+        }}]
+
+        res = forecast_rewards("axis_test", weights, trains, evals)
+        by_name = {s["name"]: s for s in res["suggestions"]}
+        self.assertIn("w_alt", by_name)
+        self.assertGreater(by_name["w_alt"]["suggested"], weights["w_alt"])
+        self.assertNotIn("w_spd", by_name)
+        self.assertNotIn("w_hdg", by_name)
+        self.assertNotIn("w_beta", by_name)
+
+    def test_reward_suggestions_http_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rd = root / "demo_run"
+            rd.mkdir(parents=True)
+            (rd / "status.json").write_text(json.dumps({
+                "state": "stopped", "step": 100, "total": 1000,
+                "reward_weights": {"w_alt": 1.0, "w_spd": 0.5, "w_hdg": 2.0, "survival_bonus": 0.3},
+            }), encoding="utf-8")
+            (rd / "metrics.jsonl").write_text(json.dumps({
+                "type": "train", "step": 100, "update": 1,
+                "reward_terms": {"survive": 0.3, "track": -0.4, "progress": 0.1},
+                "ep_length": 400.0, "alt_err_m": 5.0, "spd_err_ms": 1.0, "hdg_err_deg": 2.0,
+            }) + "\n", encoding="utf-8")
+            srv, hub = create_server(host="127.0.0.1", port=0, runs_dir=root, gpu_poll_interval=60.0)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_port}"
+                code, _, raw = _req(base + "/api/run/demo_run/reward_suggestions")
+                self.assertEqual(code, 200)
+                data = json.loads(raw)
+                self.assertEqual(data["run"], "demo_run")
+                self.assertIn("forecast", data)
+                self.assertIn("net_step_reward", data["forecast"])
+            finally:
+                hub.stop_all()
+                srv.shutdown()
+                srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

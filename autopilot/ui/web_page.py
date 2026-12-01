@@ -730,11 +730,13 @@ async function suggestRewards() {
       ? "eval score " + fmt(r.last_eval_score, 3) : "eval score —";
     const box = $("rwSuggest");
     box._suggestions = r.suggestions || [];
+    const fc = r.forecast || {};
+    const head = fc.summary ? `[${fc.confidence || "?"}] ${fc.summary}\n` : "";
     if (!box._suggestions.length) {
-      box.textContent = "Прогноз: сейчас веса сбалансированы, правок не требуется.";
+      box.textContent = head + "Прогноз: сейчас веса сбалансированы, правок не требуется.";
       return;
     }
-    box.textContent = box._suggestions.map(s => `${s.name}: ${s.current} → ${s.suggested}\n   ${s.reason}`).join("\n");
+    box.textContent = head + box._suggestions.map(s => `${s.name}: ${s.current} → ${s.suggested}\n   ${s.reason}`).join("\n");
     box.scrollTop = 0;
   } catch (e) { flash("Прогноз: " + e.message, true); }
 }

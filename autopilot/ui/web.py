@@ -41,6 +41,7 @@ from ..rl.config import (
     parse_value,
     stages_for_task,
 )
+from ..rl.forecast import forecast_rewards
 from .runctl import PROJECT_ROOT, RunManager, python_executable
 from .web_page import HTML_PAGE
 
@@ -579,9 +580,9 @@ class WebHub:
         return {"run": name, "lines": mgr.tail_log(n)}
 
     def reward_suggestions(self, name: str) -> Dict[str, Any]:
-        """Эвристический прогноз весов наград по последним reward_terms и eval-скором.
+        """Физически нормированный прогноз весов наград по reward_terms, eval-скорам и истории правок.
 
-        Не меняет ничего сам: возвращает список рекомендуемых правок в пределах REWARD_BOUNDS.
+        Не меняет ничего сам: возвращает диагностику, прогноз и список рекомендуемых правок в REWARD_BOUNDS.
         UI показывает их одной кнопкой, а применяет уже через /control cmd=reward.
         """
         mgr = self._manager(name)
@@ -590,62 +591,15 @@ class WebHub:
             raise FileNotFoundError(f"run {name!r} not found")
         with self._lock:
             mgr.refresh()
-        status = dict(mgr.data.status)
+            status = dict(mgr.data.status)
+            trains = list(mgr.data.train)
+            evals = list(mgr.data.evals)
         current = {k: float(v) for k, v in (status.get("reward_weights") or {}).items() if k in REWARD_BOUNDS}
         if not current:
             cfg = self._read_json_file(d / "config.json") or {}
             current = {k: float(v) for k, v in cfg.items() if k in REWARD_BOUNDS and isinstance(v, (int, float))}
-
-        trains = [r for r in mgr.data.train if isinstance(r.get("reward_terms"), dict)][-60:]
-        evals = [r for r in mgr.data.evals][-5:]
-        terms: Dict[str, List[float]] = {}
-        for r in trains:
-            for k, v in r["reward_terms"].items():
-                if isinstance(v, (int, float)) and math.isfinite(float(v)):
-                    terms.setdefault(k, []).append(float(v))
-        means = {k: sum(v) / len(v) for k, v in terms.items() if v}
-
-        suggestions: List[Dict[str, Any]] = []
-
-        def add(w: str, suggested: float, reason: str) -> None:
-            bounds = REWARD_BOUNDS.get(w)
-            if not bounds:
-                return
-            lo, hi = bounds
-            cur = float(current.get(w, 0.0))
-            s = float(min(hi, max(lo, suggested)))
-            if abs(s - cur) > 1e-9:
-                suggestions.append({"name": w, "current": round(cur, 4), "suggested": round(s, 4),
-                                    "reason": reason, "bounds": [lo, hi]})
-
-        track = means.get("track")
-        if track is not None and track < -0.5:
-            add("w_alt", current.get("w_alt", 1.0) * 1.5, f"track={track:.2f}: сильнее наказывать ошибку высоты")
-            add("w_spd", current.get("w_spd", 0.5) * 1.5, f"track={track:.2f}: сильнее наказывать ошибку скорости")
-            add("w_hdg", current.get("w_hdg", 2.0) * 1.5, f"track={track:.2f}: сильнее наказывать ошибку курса")
-
-        for w, key in (("w_beta", "sideslip"), ("w_rud", "rudder"), ("w_cross", "cross"),
-                       ("w_roll_rate", "roll_rate"), ("w_smooth", "smooth")):
-            v = means.get(key)
-            if v is not None and v < -0.03:
-                add(w, current.get(w, 0.0) * 1.6, f"{key}={v:.3f}: штраф растёт, усилить вес")
-
-        if evals:
-            last_score = float(evals[-1].get("score", 0.0) or 0.0)
-            if last_score < 0.6:
-                add("w_success_bonus", current.get("w_success_bonus", 100.0) * 1.4,
-                    f"eval score={last_score:.2f}: платить больше за успешный финал эпизода")
-                add("w_progress", current.get("w_progress", 10.0) * 1.3,
-                    f"eval score={last_score:.2f}: усилить прогресс-сигнал")
-                surv = current.get("survival_bonus", 0.3)
-                if surv > 0.05:
-                    add("survival_bonus", surv * 0.7, f"eval score={last_score:.2f}: меньше платить за простое выживание")
-        return {
-            "run": name,
-            "means": {k: round(v, 4) for k, v in sorted(means.items())},
-            "last_eval_score": round(float(evals[-1].get("score", 0.0) or 0.0), 4) if evals else None,
-            "suggestions": suggestions[:12],
-        }
+        changes = self._read_jsonl(d / "changes.jsonl", limit=50)
+        return forecast_rewards(name, current, trains, evals, changes)
 
     def launch_run(self, body: Dict[str, Any]) -> Dict[str, Any]:
         raw_vals = body.get("values") if isinstance(body.get("values"), dict) else body
