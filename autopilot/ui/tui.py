@@ -19,12 +19,12 @@ from typing import Any, Dict, List, Optional
 from ..rl.config import PARAMS, STAGES, LIVE_PARAMS, defaults, parse_value
 from .runctl import RunManager
 
-TABS = ("Dashboard", "Config", "Curriculum", "Eval", "Runs", "Logs", "Agent")
+TABS = ("Dashboard", "Config", "Curriculum", "Eval", "Runs", "Logs")
 NUM_STAGES = len(STAGES)
 
 HELP_LINES = [
     "GLOBAL",
-    "  Tab / Shift-Tab, 1-7   switch tab            ?  this help          q  quit",
+    "  Tab / Shift-Tab, 1-6   switch tab            ?  this help          q  quit",
     "  s  start training (Config values)            p  pause / resume",
     "  x  graceful stop (via control file)          X  stop via SIGTERM (also graceful: saves)",
     "  K  KILL -9 the trainer (asks to confirm; no checkpoint is written)",
@@ -401,7 +401,7 @@ class App:
         if self.flash_msg and time.time() < self.flash_until:
             self.put(h - 1, 1, self.flash_msg, self.attr("warn", curses.A_BOLD))
         else:
-            self.put(h - 1, 1, "s start  p pause  x stop  e eval  c save  [ ] stage  a auto  Tab/1-7 tabs  ? help  q quit",
+            self.put(h - 1, 1, "s start  p pause  x stop  e eval  c save  [ ] stage  a auto  Tab/1-6 tabs  ? help  q quit",
                      curses.A_DIM)
 
         if self.edit is not None:
@@ -593,40 +593,6 @@ class App:
             else:
                 a = curses.A_BOLD if run.name == self.runs.selected else 0
                 self.put(top + 2 + r, 1, line, a | (self.attr("ok") if run.state in ("running", "paused") else 0))
-
-    # Вкладка Agent
-    def keys_agent(self, ch: int, c: str) -> None:
-        pass
-
-    def draw_agent(self, top: int, hgt: int, w: int) -> None:
-        self.put(top, 1, "LLM supervisor audit log (runs/<name>/agent.jsonl) - start it with: python -m autopilot agent --run <name> [--apply]",
-                 self.attr("acc", curses.A_BOLD))
-        d = self.runs.run_dir()
-        rows = []
-        try:
-            lines = (d / "agent.jsonl").read_text().splitlines()[-(hgt - 2):] if d else []
-        except OSError:
-            lines = []
-        if not lines:
-            self.put(top + 2, 1, "No agent activity for this run yet. Humans keep full control: all keys still work while an agent runs.")
-            return
-        import json as _json
-        for line in lines:
-            try:
-                r = _json.loads(line)
-            except ValueError:
-                continue
-            t = time.strftime("%H:%M:%S", time.localtime(r.get("time", 0)))
-            if r.get("tool") in ("get_status", "get_trend", "list_checkpoints"):
-                continue
-            if r.get("tool") == "llm_decision":
-                rows.append((f"{t}  [{r.get('mode')}] {r.get('reasoning', '')}", "acc"))
-            elif r.get("ok"):
-                rows.append((f"{t}  {r['tool']} {r.get('args', {})} -> {r.get('result')}" + ("" if r.get("applied") else "  (not applied)"), "ok"))
-            else:
-                rows.append((f"{t}  {r.get('tool')} {r.get('args', {})} REJECTED: {r.get('error')}", "bad"))
-        for i, (text, col) in enumerate(rows[-(hgt - 2):]):
-            self.put(top + 1 + i, 1, text, self.attr(col))
 
     # Вкладка Logs
     def draw_logs(self, top: int, hgt: int, w: int) -> None:

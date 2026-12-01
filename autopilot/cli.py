@@ -6,11 +6,13 @@ cli.py
   tui     консольный интерфейс (по умолчанию)
   web     локальный веб-пульт управления (http://127.0.0.1:8080)
   train   обучение PPO без UI (все флаги: python -m autopilot train -h)
+  bc      BC-тюнинг политики по JSONL-логу из X-Plane (--data/--checkpoint)
+  compare сравнение двух чекпоинтов на одинаковых Sim-to-Real сценариях
+  plot    PNG-графики полёта из JSONL-лога моста или eval-траектории
   eval    оценка чекпоинта на наборе целевых сценариев
   mission единый диспетчер миссии (Goal -> ILS -> Rollout, симулятор и X-Plane 11)
   bench   стресс-бенчмарк посадки: PPO против классического PID-регулятора
-  bridge  UDP-мост к X-Plane 11 (по умолчанию только чтение --shadow)
-  agent   супервайзер на локальной LLM (Ollama / llama.cpp, по умолчанию dry-run)
+  bridge  UDP-мост к X-Plane 11 (RREF или плагин XPlaneConnect; по умолчанию только чтение --shadow)
   check   проверка PyTorch / CUDA / Tesla P100 перед обучением
   test    прогон всех модульных тестов
   sim     быстрый дымовой тест физики и среды
@@ -40,10 +42,21 @@ def main(argv: Optional[List[str]] = None) -> None:
         from .ui.web import main as web_main
         web_main(rest)
     elif cmd == "train":
-        from .rl.config import build_parser
+        from .rl.config import build_parser, explicit_params
         args = build_parser().parse_args(rest)
+        # Явно переданные флаги важнее значений из чекпоинта при --resume
+        args.explicit_params = explicit_params(rest)
         from .core import run_training
         run_training(args)
+    elif cmd == "bc":
+        from .rl.bc import main as bc_main
+        bc_main(rest)
+    elif cmd == "compare":
+        from .rl.compare import main as compare_main
+        compare_main(rest)
+    elif cmd == "plot":
+        from .rl.plot import main as plot_main
+        plot_main(rest)
     elif cmd == "eval":
         from .rl.evaluate import main as eval_main
         eval_main(rest)
@@ -59,9 +72,6 @@ def main(argv: Optional[List[str]] = None) -> None:
     elif cmd == "check":
         from .check import run_checks
         sys.exit(run_checks())
-    elif cmd == "agent":
-        from .agent.supervisor import main as agent_main
-        agent_main(rest)
     elif cmd == "test":
         import unittest
         root = Path(__file__).resolve().parents[1]

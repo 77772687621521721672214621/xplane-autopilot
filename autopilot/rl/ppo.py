@@ -31,14 +31,20 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from ..check import configure_fp32_eager, has_arch_kernel
-from ..sim.goal_env import GOAL_OBS_DIM, NUM_STAGES, OBS_SPEC_VERSION, GoalEnvConfig, GoalFlightEnv
+from ..sim.goal_env import GOAL_OBS_DIM, NUM_STAGES, OBS_SPEC_VERSION, REWARD_VERSION, GoalEnvConfig, GoalFlightEnv
 from ..sim.ils_env import ILS_NUM_STAGES, ILS_OBS_DIM, ILS_OBS_SPEC_VERSION, ILSEnvConfig, ILSFlightEnv
-from .config import LIVE_PARAMS, REWARD_BOUNDS, apply_preset, auto_batch_config
+from ..sim.takeoff_env import (TAKEOFF_NUM_STAGES, TakeoffEnvConfig, TakeoffFlightEnv,
+                               evaluate_takeoff)
+from .config import KL_LR_MAX, KL_LR_MIN, LIVE_PARAMS, REWARD_BOUNDS, adapt_lr_factor, apply_preset, auto_batch_config
 from .evaluate import evaluate_stages
 from .live import LiveParams
 from .policy import ActorCriticNet
 from .ppo_update import ppo_update
 from .state import ACTION_DIST, CKPT_VERSION, CheckpointError, TrainState, check_meta
+
+# Сколько раз за этап разрешено авто-восстановление из best.pt. Дальше откаты бессмысленны:
+# прогон должен продолжать обучение (best.pt остаётся на диске как эталон качества).
+MAX_RECOVERIES_PER_STAGE = 3
 
 
 def check_cuda_arch(device: torch.device) -> None:
@@ -84,6 +90,8 @@ class Trainer:
     def __init__(self, args) -> None:
         apply_preset(args)
         self.args = args
+        # Гиперпараметры, заданные флагами CLI: при resume они важнее значений из чекпоинта
+        self.explicit_params = set(getattr(args, "explicit_params", None) or ())
         self.device = torch.device(args.device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
         check_cuda_arch(self.device)
         on_gpu = self.device.type == "cuda"
@@ -107,17 +115,19 @@ class Trainer:
 
         torch.manual_seed(args.seed)
         self.task = str(getattr(args, "task", "goal") or "goal").strip().lower()
-        if self.task not in ("goal", "ils"):
-            raise ValueError(f"unknown task {self.task!r}; expected 'goal' or 'ils'")
+        if self.task not in ("goal", "ils", "takeoff"):
+            raise ValueError(f"unknown task {self.task!r}; expected 'goal', 'ils' or 'takeoff'")
         is_ils = self.task == "ils"
         self.obs_dim = ILS_OBS_DIM if is_ils else GOAL_OBS_DIM
         self.obs_spec_version = ILS_OBS_SPEC_VERSION if is_ils else OBS_SPEC_VERSION
-        self.num_stages = ILS_NUM_STAGES if is_ils else NUM_STAGES
+        self.num_stages = ILS_NUM_STAGES if is_ils else (TAKEOFF_NUM_STAGES if self.task == "takeoff" else NUM_STAGES)
 
         hidden = tuple(int(h) for h in str(args.hidden).split(",") if h.strip())
         sep_vf = bool(getattr(args, "separate_vf", False))
         self.policy = ActorCriticNet(obs_dim=self.obs_dim, hidden=hidden, separate_vf=sep_vf).to(self.device)
-        self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=args.lr, eps=1e-5)
+        # eps=1e-8: у актора градиенты на 1-2 порядка меньше, чем у критика, и с eps=1e-5
+        # Adam гасил именно их (политика «не училась», а ствол уезжал за критиком).
+        self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=args.lr, eps=1e-8)
         self.rms = RunningMeanStd()
 
         self.global_step = 0
@@ -139,25 +149,38 @@ class Trainer:
                 ILSEnvConfig(num_envs=args.eval_envs, device=str(self.device), noise_scale=args.noise_scale),
                 seed=args.seed + 1,
             )
+        elif self.task == "takeoff":
+            self.env = TakeoffFlightEnv(
+                TakeoffEnvConfig(num_envs=self.num_envs, device=str(self.device), stage=self.stage,
+                                 mix_current=args.mix_current),
+                seed=args.seed,
+            )
+            self.eval_env = TakeoffFlightEnv(
+                TakeoffEnvConfig(num_envs=args.eval_envs, device=str(self.device)), seed=args.seed + 1,
+            )
         else:
             self.env = GoalFlightEnv(
                 GoalEnvConfig(num_envs=self.num_envs, device=str(self.device), stage=self.stage,
                               mix_current=args.mix_current, noise_scale=args.noise_scale,
-                              action_delay_steps=delay_steps),
+                              action_delay_steps=delay_steps, gamma=float(args.gamma)),
                 seed=args.seed,
             )
             self.eval_env = GoalFlightEnv(
-                GoalEnvConfig(num_envs=args.eval_envs, device=str(self.device), noise_scale=args.noise_scale),
+                GoalEnvConfig(num_envs=args.eval_envs, device=str(self.device), noise_scale=args.noise_scale,
+                              gamma=float(args.gamma)),
                 seed=args.seed + 1,
             )
-        self.env.defer_episode_info = on_gpu
-        # Тренер хранит и валидирует все параметры, доступные для живого редактирования
-        self.live = LiveParams({k: getattr(args, k) for k in LIVE_PARAMS},
-                               {k: getattr(self.env.cfg, k) for k in REWARD_BOUNDS})
+        self.env.defer_episode_info = bool(on_gpu and self.task != "takeoff")
+        # Тренер хранит и валидирует все параметры, доступные для живого редактирования.
+        # Веса награды берём только те, что реально есть у среды: у ILS-среды свой набор.
+        rewards = {k: getattr(self.env.cfg, k) for k in REWARD_BOUNDS if hasattr(self.env.cfg, k)}
+        self.live = LiveParams({k: getattr(args, k) for k in LIVE_PARAMS}, rewards)
         self.need_env_reset = False
         self.anchor_policy: Optional[ActorCriticNet] = None
         self._collapse_streak = 0
         self._recovery_count = 0
+        self._recovery_disabled = False
+        self._need_baseline_eval = False
 
         self._resume_if_requested()
         if self.best_score > 0.0:
@@ -171,12 +194,19 @@ class Trainer:
         self.save_requested = False
         self.eval_requested = False
         self.sps = 0.0
+        # Разложение времени апдейта: sps выше считает только rollout+update и не видит,
+        # сколько реально стоит eval. Эти поля пишутся в metrics.jsonl и status.json.
+        self.rollout_ms = 0.0
+        self.update_ms = 0.0
+        self.eval_ms = 0.0
+        self.wall_sps = 0.0
         self.t_start = time.time()
 
         cmd = shlex.join([sys.executable, "-m", "autopilot"] + sys.argv[1:])
         with open(self.run_dir / "command.txt", "a") as f:
             f.write(f"# {datetime.now().isoformat(timespec='seconds')}\n{cmd}\n")
-        (self.run_dir / "config.json").write_text(json.dumps(vars(args), indent=2, default=str))
+        cfg = {k: v for k, v in vars(args).items() if k != "explicit_params"}
+        (self.run_dir / "config.json").write_text(json.dumps(cfg, indent=2, default=str))
 
     # Сохранение и загрузка состояния обучения
     def _resume_if_requested(self) -> None:
@@ -190,8 +220,20 @@ class Trainer:
                 return
             raise FileNotFoundError(path)
         ck = torch.load(path, map_location=self.device, weights_only=False)
+        foreign = path.resolve().parent.parent != self.run_dir.resolve()
         self._restore(ck, restore_rng=True)
-        print(f"[resume] loaded {path} (step {self.global_step:,}, stage {self.stage})")
+        if foreign:
+            stale = self.best_score
+            self.best_score = -1.0
+            self._need_baseline_eval = True
+            print(f"[resume] {path} is from another run: inherited best_score={stale:.3f} is not comparable "
+                  f"with this evaluator, re-baselining with a fresh eval", flush=True)
+        if self.global_step >= int(a.total_timesteps):
+            old_total = int(a.total_timesteps)
+            a.total_timesteps = self.global_step + 50_000_000
+            print(f"[resume] total_timesteps={old_total:,} is below the resumed step {self.global_step:,}; "
+                  f"extended to {a.total_timesteps:,} (use --max-updates to bound the session)", flush=True)
+        print(f"[resume] loaded {path} (step {self.global_step:,}, stage {self.stage})", flush=True)
 
     def _train_state(self) -> TrainState:
         return TrainState(
@@ -199,7 +241,8 @@ class Trainer:
             stage_start_step=self.stage_start_step, best_score=self.best_score,
             reward_rms=[self.rms.mean, self.rms.var, self.rms.count],
             live_params=dict(self.live.params), reward_weights=dict(self.live.rewards),
-            last_agent_change_update=dict(self.live.last_agent_change_update))
+            last_agent_change_update=dict(self.live.last_agent_change_update),
+            reward_version=REWARD_VERSION)
 
     def _rng_state(self) -> Dict[str, Any]:
         st: Dict[str, Any] = {"torch": torch.get_rng_state(), "env": self.env.dyn.gen.get_state(),
@@ -229,10 +272,29 @@ class Trainer:
         self.policy.load_state_dict(ck["model"])
         self.optimizer.load_state_dict(ck["optimizer"])
         self.global_step, self.update, self.stage = ts.global_step, ts.update, ts.stage
+        # Fine-tuning с явным --start-stage (например, stage_4_done -> stage_5_xplane)
+        # должен стартовать с указанного этапа, а не молча откатываться к этапу чекпоинта.
+        if "start_stage" in self.explicit_params:
+            target = max(1, min(self.num_stages, int(self.args.start_stage)))
+            if target != self.stage:
+                print(f"[resume] curriculum stage overridden by --start-stage: {self.stage} -> {target}", flush=True)
+                self.stage = target
+                self.stage_start_step = ts.global_step
+                self.args.stage_start_step = ts.global_step
         self.stage_start_step, self.best_score = ts.stage_start_step, ts.best_score
         self.rms.mean, self.rms.var, self.rms.count = ts.reward_rms
-        self.live = LiveParams({**self.live.params, **ts.live_params}, {**self.live.rewards, **ts.reward_weights},
-                               ts.last_agent_change_update)
+        # Явно заданные CLI-гиперпараметры не перетираются значениями из чекпоинта
+        restored = {k: v for k, v in ts.live_params.items() if k not in self.explicit_params}
+        same_reward = int(getattr(ts, "reward_version", 0)) == int(REWARD_VERSION)
+        rewards = ({**self.live.rewards, **{k: v for k, v in ts.reward_weights.items() if k in self.live.rewards}}
+                   if same_reward else dict(self.live.rewards))
+        self.live = LiveParams({**self.live.params, **restored}, rewards, ts.last_agent_change_update)
+        if not same_reward:
+            # Чекпоинт писался с другой функцией награды: его веса и нормировка возврата
+            # относятся к другой шкале. Оставляем текущий баланс и обнуляем нормировщик.
+            self.rms.mean, self.rms.var, self.rms.count = 0.0, 1.0, 1e-4
+            print(f"[resume] reward function changed (reward_version {getattr(ts, 'reward_version', 0)} -> "
+                  f"{REWARD_VERSION}): keeping current reward weights, resetting the return normalizer", flush=True)
         self._mirror_live()
         if restore_rng and "rng" in ck:
             r = ck["rng"]
@@ -276,6 +338,8 @@ class Trainer:
             "stage": self.stage, "stage_start_step": self.stage_start_step,
             "auto_curriculum": bool(self.args.auto_curriculum), "mix_current": self.args.mix_current,
             "sps": self.sps, "elapsed": time.time() - self.t_start, "time": time.time(),
+            "rollout_ms": self.rollout_ms, "update_ms": self.update_ms,
+            "eval_ms": self.eval_ms, "wall_sps": self.wall_sps,
             "best_score": self.best_score,
             **self.live.snapshot(),
             "last_agent_change_update": dict(self.live.last_agent_change_update),
@@ -365,26 +429,58 @@ class Trainer:
         else:
             self.anchor_policy.load_state_dict(self.policy.state_dict())
 
-    def _load_checkpoint_weights(self, name: str) -> None:
-        """Откат всего состояния прогона к указанному чекпоинту (кроме ГПСЧ)."""
+    def _load_checkpoint_weights(self, name: str, keep_progress: bool = False) -> None:
+        """Откат прогона к указанному чекпоинту (кроме ГПСЧ).
+
+        keep_progress=True — «мягкий» откат для авто-восстановления: веса, оптимизатор и
+        нормировка наград возвращаются к чекпоинту, а счётчики шагов, этап curriculum и
+        подобранные на лету гиперпараметры сохраняются. Иначе прогон бесконечно переигрывает
+        один и тот же отрезок: шаг откатывается, lr/anchor сбрасываются к значениям чекпоинта.
+        """
         if not re.fullmatch(r"[A-Za-z0-9_.\-]+\.pt", name) or ".." in name:
             raise ValueError(f"bad checkpoint name {name!r}")
         path = self.ckpt_dir / name
         if not path.exists():
             raise FileNotFoundError(path)
         ck = torch.load(path, map_location=self.device, weights_only=False)
+        if keep_progress:
+            ck_stage = int(ck.get("train_state", {}).get("stage", self.stage))
+            if ck_stage != self.stage:
+                self._event(f"skip rollback to {name}: it belongs to stage {ck_stage}, current stage {self.stage}")
+                return
+            keep = (self.global_step, self.update, self.stage, self.stage_start_step,
+                    dict(self.live.params), dict(self.live.rewards), dict(self.live.last_agent_change_update))
         self._restore(ck, restore_rng=False)
+        if keep_progress:
+            self.global_step, self.update, self.stage, self.stage_start_step = keep[:4]
+            self.live = LiveParams(keep[4], keep[5], keep[6])
+            self._mirror_live()
         self._refresh_anchor()
         self._collapse_streak = 0
-        self._event(f"ROLLBACK to {name}: step {self.global_step:,}, stage {self.stage} (full state restored)")
+        self._event(f"ROLLBACK to {name}: step {self.global_step:,}, stage {self.stage}"
+                    + ("" if keep_progress else " (full state restored)"))
 
     def _set_stage(self, stage: int, why: str) -> None:
-        stage = max(1, min(NUM_STAGES, stage))
+        stage = max(1, min(self.num_stages, stage))
         if stage == self.stage:
             return
+        old_stage = self.stage
         self.stage = stage
         self.stage_start_step = self.global_step
         self.best_score = -1.0
+        self._recovery_count = 0
+        self._recovery_disabled = False
+        self._collapse_streak = 0
+        # best.pt прошлого этапа несравним с оценкой нового набора этапов: убираем его из
+        # авто-восстановления, но оставляем на диске как эталон завершённого этапа.
+        prev_best = self.ckpt_dir / "best.pt"
+        if prev_best.exists():
+            archived = self.ckpt_dir / f"best_stage{old_stage}.pt"
+            try:
+                os.replace(prev_best, archived)
+                self._event(f"archived best.pt -> {archived.name} (stage {old_stage} done)")
+            except OSError:
+                pass
         self.env.set_curriculum(stage, self.args.mix_current)
         self._event(f"curriculum stage -> {stage} ({why})")
 
@@ -406,43 +502,60 @@ class Trainer:
     # Оценка и автопереход по этапам
     def _evaluate(self) -> None:
         stages = list(range(1, self.stage + 1))
-        res = evaluate_stages(self.policy, self.eval_env, stages, seed=self.args.seed + 10_000)
+        t_eval0 = time.time()
+        if self.task == "takeoff":
+            res = evaluate_takeoff(self.policy, self.eval_env, stages=stages, seed=self.args.seed + 10_000)
+        else:
+            res = evaluate_stages(self.policy, self.eval_env, stages, seed=self.args.seed + 10_000)
+        # Стоимость оценки: при прежнем последовательном прогоне 13 сценариев она
+        # занимала ~52 с против ~10 с обучения на те же 20 апдейтов.
+        self.eval_ms = (time.time() - t_eval0) * 1e3
         score = sum(res[s]["success"] for s in stages) / len(stages)
         self.last_eval = {"stage": self.stage, "score": score, "results": res}
         self._log({"type": "eval", "step": self.global_step, "update": self.update,
-                   "stage": self.stage, "score": score, "results": {str(k): v for k, v in res.items()}})
+                   "stage": self.stage, "score": score, "eval_ms": self.eval_ms,
+                   "results": {str(k): v for k, v in res.items()}})
         line = " ".join(f"s{s}:{res[s]['success']:.2f}" for s in stages)
         print(f"[eval] step {self.global_step:,} score {score:.3f} | {line}", flush=True)
         if score > self.best_score:
             self.best_score = score
             self._collapse_streak = 0
+            self._recovery_count = 0
+            self._recovery_disabled = False
             self._save("best.pt", weights_only_copy=True)
             self._refresh_anchor()
         elif self.best_score >= 0.50 and score < self.best_score - 0.12:
             self._collapse_streak += 1
             if self._collapse_streak >= 4 and (self.ckpt_dir / "best.pt").exists():
-                prev_lr = float(self.live.params.get("lr", self.args.lr))
-                self._load_checkpoint_weights("best.pt")
-                self._recovery_count += 1
-                ckpt_lr = float(self.live.params.get("lr", self.args.lr))
-                new_lr = max(5e-6, min(prev_lr, ckpt_lr) * 0.7)
-                rec = self.live.propose("param", "lr", new_lr, source="ui", update=self.update,
-                                        reason="auto-recovery after 4 collapsed evals")
-                if rec["accepted"]:
-                    self._mirror_live()
-                cur_anchor = float(getattr(self.args, "anchor_kl_coef", 0.0) or 0.0)
-                if cur_anchor > 0.0:
-                    self.args.anchor_kl_coef = min(0.5, cur_anchor * 1.5)
-                self._event(
-                    f"AUTO-RECOVERY #{self._recovery_count} from eval {score:.3f} -> "
-                    f"restored best.pt ({self.best_score:.3f}), lr={self.args.lr:g}, "
-                    f"anchor_kl={float(getattr(self.args, 'anchor_kl_coef', 0.0) or 0.0):g}"
-                )
+                if self._recovery_disabled or self._recovery_count >= MAX_RECOVERIES_PER_STAGE:
+                    if not self._recovery_disabled:
+                        self._recovery_disabled = True
+                        self._event(f"auto-recovery exhausted for stage {self.stage} "
+                                    f"(after {self._recovery_count} rollbacks): training continues as is")
+                    self._collapse_streak = 0
+                else:
+                    prev_lr = float(self.live.params.get("lr", self.args.lr))
+                    self._load_checkpoint_weights("best.pt", keep_progress=True)
+                    self._recovery_count += 1
+                    new_lr = max(1e-6, prev_lr * 0.7)
+                    rec = self.live.propose("param", "lr", new_lr, source="ui", update=self.update,
+                                            reason="auto-recovery after 4 collapsed evals")
+                    if rec["accepted"]:
+                        self._mirror_live()
+                    cur_anchor = float(getattr(self.args, "anchor_kl_coef", 0.0) or 0.0)
+                    if cur_anchor > 0.0:
+                        self.args.anchor_kl_coef = min(0.5, cur_anchor * 1.5)
+                    self._event(
+                        f"AUTO-RECOVERY #{self._recovery_count} from eval {score:.3f} -> "
+                        f"restored best.pt ({self.best_score:.3f}), lr={self.args.lr:g}, "
+                        f"anchor_kl={float(getattr(self.args, 'anchor_kl_coef', 0.0) or 0.0):g}, "
+                        f"step kept at {self.global_step:,}"
+                    )
         else:
             self._collapse_streak = 0
 
         a = self.args
-        if (a.auto_curriculum and self.stage < NUM_STAGES
+        if (a.auto_curriculum and self.stage < self.num_stages
                 and self.global_step - self.stage_start_step >= a.min_stage_steps
                 and res[self.stage]["success"] >= a.advance_success):
             self._save(f"stage_{self.stage}_done.pt")
@@ -464,6 +577,13 @@ class Trainer:
         print(f"[train] run={self.run_name} device={dev} envs={N} batch={batch:,} "
               f"minibatch={min(a.minibatch_size, batch)} stage={self.stage} total={a.total_timesteps:,}", flush=True)
         self._event(f"run started on {dev}, {N} envs, stage {self.stage}")
+
+        # Свежий чекпоинт из другого прогона: измеряем реальный стартовый score этим же
+        # оценщиком, чтобы best_score/best.pt и порог авто-восстановления были достоверными.
+        if self._need_baseline_eval:
+            self._need_baseline_eval = False
+            self._event("baseline eval of resumed weights (best_score re-baselined for the current evaluator)")
+            self._evaluate()
 
         # Zero-allocation буферы rollout/GAE (выделяются один раз в VRAM до начала цикла обучения)
         obs_buf = torch.zeros(T, N, self.env.obs_dim, device=dev)
@@ -498,6 +618,9 @@ class Trainer:
         obs, _ = self.env.reset(seed=a.seed + self.update)
         ret_acc = torch.zeros(N, device=dev)
         session_updates = 0
+        # Для wall-clock sps: он учитывает и eval, и сохранения, а self.sps — только rollout+update.
+        steps_session_start = self.global_step
+        t_session_start = time.time()
         error: Optional[BaseException] = None
         term_keys: Tuple[str, ...] = ()
         term_sums: Optional[torch.Tensor] = None
@@ -618,6 +741,7 @@ class Trainer:
                         adv_buf[t].copy_(last_gae)
                     torch.add(adv_buf, val_buf, out=returns_buf)
 
+                t_rollout = time.time()
                 self.global_step += batch
                 self.update += 1
                 session_updates += 1
@@ -627,15 +751,40 @@ class Trainer:
                     self.policy, self.optimizer,
                     {"obs": obs_buf.reshape(-1, self.env.obs_dim), "raw_action": raw_buf.reshape(-1, self.env.act_dim),
                      "logp": logp_buf.reshape(-1), "adv": adv_buf.reshape(-1), "ret": returns_buf.reshape(-1),
-                     "value": val_buf.reshape(-1)}, a, anchor_policy=self.anchor_policy)
+                     "value": val_buf.reshape(-1)}, a, anchor_policy=self.anchor_policy, stage=self.stage)
+
+                # KL-контроллер: держит фактический размер шага политики у target_kl.
+                # Без него lr легко уезжает в «замороженный» режим (KL в 200 раз ниже цели),
+                # а оператор тюнит lr наугад по одному прогону.
+                if bool(getattr(a, "adapt_lr", False)) and float(a.target_kl) > 0.0:
+                    cur_kl = float(stats.get("approx_kl", 0.0))
+                    factor = adapt_lr_factor(cur_kl, float(a.target_kl))
+                    if factor != 1.0:
+                        new_lr = min(KL_LR_MAX, max(KL_LR_MIN, float(a.lr) * factor))
+                        rec_lr = self.live.propose("param", "lr", new_lr, source="kl-controller", update=self.update,
+                                                   reason=f"approx_kl={cur_kl:.4f} vs target {float(a.target_kl):g}")
+                        if rec_lr["accepted"]:
+                            self._mirror_live()
+                            if self.update % 5 == 0:      # не засоряем ленту: lr двигается почти каждый апдейт
+                                self._event(f"kl-controller lr {rec_lr['old']:.2e} -> {new_lr:.2e} "
+                                            f"(approx_kl {cur_kl:.4f}, target {float(a.target_kl):g})")
+
+                t_update = time.time()
 
                 dt = time.time() - t0
                 self.sps = batch / max(dt, 1e-9)
+                self.rollout_ms = (t_rollout - t0) * 1e3
+                self.update_ms = (t_update - t_rollout) * 1e3
+                steps_since_start = self.global_step - steps_session_start
+                wall = time.time() - t_session_start
+                self.wall_sps = steps_since_start / max(wall, 1e-9)
 
                 # Запись агрегированных метрик в metrics.jsonl и консоль
                 rec: Dict[str, Any] = {
                     "type": "train", "step": self.global_step, "update": self.update, "stage": self.stage,
-                    "sps": self.sps, "lr": lr_now, "ret_std": std, **stats,
+                    "sps": self.sps, "lr": lr_now, "lr_base": float(a.lr), "ret_std": std, **stats,
+                    "rollout_ms": self.rollout_ms, "update_ms": self.update_ms,
+                    "eval_ms": self.eval_ms, "wall_sps": self.wall_sps,
                     "reward_terms": reward_terms,
                     "ep_return": None, "ep_length": None, "success": None,
                     "alt_err_m": None, "spd_err_ms": None, "hdg_err_deg": None,
@@ -669,11 +818,15 @@ class Trainer:
                         rec["success_by_stage"][str(int(s_))] = eo[es == s_].mean().item()
                 self._log(rec)
                 nan = float("nan")
+                akl_txt = f" | akl {rec['anchor_kl']:.4f}" if "anchor_kl" in rec else ""
                 print(f"[{self.update:5d}] step {self.global_step:>12,} | {self.sps:9,.0f} sps | stage {self.stage} | "
                       f"ret {rec['ep_return'] if rec['ep_return'] is not None else nan:9.1f} | "
                       f"ok {rec['success'] if rec['success'] is not None else nan:.2f} | v {rec['value_loss']:.3f} | "
-                      f"ent {rec['entropy']:.2f} | kl {rec['approx_kl']:.4f} | gn {rec['grad_norm']:.2f} | "
-                      f"opt {int(rec['optimizer_updates'])}{' KL-STOP' if rec['kl_early_stop'] else ''}", flush=True)
+                      f"ent {rec['entropy']:.2f} | kl {rec['approx_kl']:.4f} | lr {rec['lr_base']:.2e} | "
+                      f"gn {rec['grad_norm']:.2f} | "
+                      f"opt {int(rec['optimizer_updates'])}{' KL-STOP' if rec['kl_early_stop'] else ''}{akl_txt} | "
+                      f"r {self.rollout_ms:.0f}ms u {self.update_ms:.0f}ms",
+                      flush=True)
 
                 if self.eval_requested or (a.eval_interval > 0 and self.update % a.eval_interval == 0):
                     self.eval_requested = False

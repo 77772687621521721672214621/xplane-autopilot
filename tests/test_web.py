@@ -1,4 +1,4 @@
-"""Тесты HTTP/REST API веб-пульта, парсинга nvidia-smi, Ollama и отката правок (без torch)."""
+"""Тесты HTTP/REST API веб-пульта, парсинга nvidia-smi и отката правок (без torch)."""
 import json
 import os
 import tempfile
@@ -9,8 +9,9 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
-from autopilot.ui.web import create_server, parse_nvidia_smi_csv, pick_recommended_model, query_ollama
+from autopilot.ui.web import create_server, parse_nvidia_smi_csv
 
 
 def _req(url: str, method: str = "GET", body=None):
@@ -20,22 +21,6 @@ def _req(url: str, method: str = "GET", body=None):
     with urllib.request.urlopen(req, timeout=5.0) as resp:
         raw = resp.read().decode("utf-8")
         return resp.status, resp.headers.get("Content-Type", ""), raw
-
-
-class _FakeOllamaTags(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/api/tags":
-            body = json.dumps({"models": [{"name": "llama3:8b", "size": 123}, {"name": "qwen2.5:7b-instruct", "size": 456}]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-    def log_message(self, *a):
-        pass
 
 
 class WebControlPanelTests(unittest.TestCase):
@@ -72,7 +57,7 @@ class WebControlPanelTests(unittest.TestCase):
             }) + "\n"
         )
 
-        self.srv, self.hub = create_server(host="127.0.0.1", port=0, runs_dir=self.root, ollama_url="http://127.0.0.1:1/v1")
+        self.srv, self.hub = create_server(host="127.0.0.1", port=0, runs_dir=self.root)
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
@@ -83,10 +68,7 @@ class WebControlPanelTests(unittest.TestCase):
         self.srv.server_close()
         self.tmp.cleanup()
 
-    def test_recommended_model_picker_and_nvidia_parser(self):
-        self.assertEqual(pick_recommended_model(["llama3:8b", "qwen2.5:7b-instruct", "qwen3:8b"]), "qwen3:8b")
-        self.assertEqual(pick_recommended_model(["mistral:7b", "qwen2.5:7b"]), "qwen2.5:7b")
-
+    def test_nvidia_parser(self):
         sample_csv = "0, NVIDIA, Tesla P100-PCIE-12GB, 87, 4200, 12288, 61\n1, Tesla V100, [N/A], 0, 16384, [Not Supported]\n"
         gpus = parse_nvidia_smi_csv(sample_csv)
         self.assertEqual(len(gpus), 2)
@@ -94,18 +76,6 @@ class WebControlPanelTests(unittest.TestCase):
         self.assertEqual(gpus[0]["mem_total_mb"], 12288.0)
         self.assertIsNone(gpus[1]["util_pct"])
         self.assertIsNone(gpus[1]["temp_c"])
-
-    def test_ollama_tags_query(self):
-        ol_srv = HTTPServer(("127.0.0.1", 0), _FakeOllamaTags)
-        threading.Thread(target=ol_srv.serve_forever, daemon=True).start()
-        try:
-            res = query_ollama(f"http://127.0.0.1:{ol_srv.server_port}/v1")
-            self.assertTrue(res["available"])
-            self.assertEqual(res["recommended_model"], "qwen2.5:7b-instruct")
-            self.assertEqual([m["name"] for m in res["models"]], ["llama3:8b", "qwen2.5:7b-instruct"])
-        finally:
-            ol_srv.shutdown()
-            ol_srv.server_close()
 
     def test_get_endpoints_and_nan_sanitization(self):
         code, ctype, html = _req(self.base + "/")
@@ -117,7 +87,6 @@ class WebControlPanelTests(unittest.TestCase):
         self.assertEqual(code, 200)
         sys_data = json.loads(sys_raw)
         self.assertIn("gpu", sys_data)
-        self.assertIn("ollama", sys_data)
         self.assertIn("w_vz", sys_data["reward_bounds"])
         self.assertEqual(sys_data["launch_presets"]["p100_turbo"]["num_envs"], 16384)
 
@@ -149,7 +118,7 @@ class WebControlPanelTests(unittest.TestCase):
         self.assertTrue(fl["ok"])
         self.assertEqual(fl["checkpoints"][0]["label"], "demo_run/latest.pt")
 
-    def test_control_and_agent_endpoints(self):
+    def test_control_endpoints(self):
         _, _, res = _req(self.base + "/api/run/demo_run/control", "POST", {"cmd": "set", "name": "lr", "value": 1e-4})
         self.assertTrue(json.loads(res)["ok"])
         _, _, res = _req(self.base + "/api/run/demo_run/control", "POST", {"cmd": "reward", "rewards": {"w_vz": 2.0, "w_smooth": 0.2}})
@@ -161,65 +130,9 @@ class WebControlPanelTests(unittest.TestCase):
         cmds = [json.loads(l) for l in (self.run_dir / "control.jsonl").read_text().splitlines()]
         self.assertEqual([c["cmd"] for c in cmds], ["set", "reward", "reward", "stage", "load"])
 
-        # Автоподключение при недоступной Ollama не падает; дальше проверяем смену режима и точный откат по index=2
-        _, _, ag_res = _req(self.base + "/api/run/demo_run/agent", "POST", {"action": "auto_connect", "url": "http://127.0.0.1:1/v1"})
-        ag = json.loads(ag_res)
-        self.assertTrue(ag["ok"])
-        self.assertEqual(ag["model"], "qwen2.5:7b-instruct")
-        self.assertTrue((self.run_dir / "agent_status.json").exists())
-
-        _, _, m_res = _req(self.base + "/api/run/demo_run/agent", "POST", {"action": "mode", "apply": True})
-        self.assertTrue(json.loads(m_res)["status"]["apply"])
-
-        _, _, rev_res = _req(self.base + "/api/run/demo_run/agent", "POST", {"action": "revert", "index": 2})
-        self.assertEqual(json.loads(rev_res)["revert"]["restored"], 1.2)
-
-        _, _, stop_res = _req(self.base + "/api/run/demo_run/agent", "POST", {"action": "stop"})
-        self.assertFalse(json.loads(stop_res)["status"]["running"])
-
-        _, _, dir_res = _req(self.base + "/api/run/demo_run/agent", "POST", {"action": "directive", "directive": "keep lr <= 5e-5"})
-        self.assertEqual(json.loads(dir_res)["directive"], "keep lr <= 5e-5")
-
         _, _, bud_res = _req(self.base + "/api/run/demo_run/control", "POST", {"cmd": "budget", "value": 1_000_000_000_000})
         self.assertTrue(json.loads(bud_res)["ok"])
         self.assertEqual(json.loads((self.run_dir / "control.jsonl").read_text().splitlines()[-1])["value"], 1_000_000_000_000)
-
-        _, _, ap_res = _req(self.base + "/api/run/demo_run/agent", "POST", {
-            "action": "apply_suggestion", "tool": "set_param", "args": {"name": "lr", "value": 2e-4}, "reason": "ui apply",
-        })
-        self.assertTrue(json.loads(ap_res)["result"]["ok"])
-
-        class _ChatMock(BaseHTTPRequestHandler):
-            def do_POST(self_h):
-                self_h.rfile.read(int(self_h.headers.get("Content-Length", "0")))
-                body = json.dumps({"choices": [{"message": {"content": json.dumps({
-                    "answer": "Метрики в норме.",
-                    "suggested_actions": [{"tool": "set_param", "args": {"name": "lr", "value": 1e-4}, "reason": "test"}],
-                })}}]}).encode()
-                self_h.send_response(200)
-                self_h.send_header("Content-Type", "application/json")
-                self_h.end_headers()
-                self_h.wfile.write(body)
-
-            def log_message(self_h, *a):
-                pass
-
-        c_srv = HTTPServer(("127.0.0.1", 0), _ChatMock)
-        threading.Thread(target=c_srv.serve_forever, daemon=True).start()
-        try:
-            _req(self.base + "/api/run/demo_run/agent", "POST", {
-                "action": "config", "url": f"http://127.0.0.1:{c_srv.server_port}/v1", "model": "qwen2.5:7b",
-            })
-            _, _, ch_res = _req(self.base + "/api/run/demo_run/agent", "POST", {"action": "chat", "message": "Как дела?"})
-            ch = json.loads(ch_res)
-            self.assertIn("норме", ch["reply"]["text"])
-            self.assertEqual(ch["reply"]["suggested_actions"][0]["tool"], "set_param")
-        finally:
-            c_srv.shutdown()
-            c_srv.server_close()
-
-        _, _, clr_res = _req(self.base + "/api/run/demo_run/agent", "POST", {"action": "clear_chat"})
-        self.assertTrue(json.loads(clr_res)["ok"])
 
     def test_error_paths_and_launch_guards(self):
         # Дублирующийся запуск на уже работающем прогоне -> 409
@@ -248,6 +161,103 @@ class WebControlPanelTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             _req(self.base + "/api/run/demo_run/control", "POST", {"cmd": "flight_test", "name": "latest.pt", "alt_delta": float("nan")})
         self.assertEqual(ctx.exception.code, 400)
+
+    def test_clean_tabs_and_checkpoint_listing(self):
+        code, _, html = _req(self.base + "/")
+        self.assertEqual(code, 200)
+        for label in ("Обучение", "Полёт / X-Plane Bridge", "Тесты и Бенчмарк", "Модели и загрузка", "Логи и Система"):
+            self.assertIn(label, html)
+        _, _, raw = _req(self.base + "/api/checkpoints")
+        labels = [c["label"] for c in json.loads(raw)["checkpoints"]]
+        self.assertEqual(labels[0], "demo_run/latest.pt")
+        self.assertIn("stage_4_done.pt", labels)          # корневой чекпоинт проекта
+
+    def test_bridge_endpoints_with_fake_process(self):
+        class _FakeProc:
+            pid = 424242
+            returncode = None
+            def poll(self):
+                return None
+            def terminate(self):
+                self.returncode = 0
+            def wait(self, timeout=None):
+                return 0
+
+        with patch("autopilot.ui.web.subprocess.Popen", return_value=_FakeProc()) as popen:
+            _, _, raw = _req(self.base + "/api/bridge/start", "POST", {
+                "checkpoint": "demo_run/latest.pt", "transport": "xpc", "shadow": False,
+                "no_safety": True, "ail_scale": 0.7, "port": 49000, "xpc_port": 49009,
+                "alt": 1200, "ias": 55, "hdg": 90,
+            })
+            self.assertTrue(json.loads(raw)["ok"])
+            cmd = popen.call_args[0][0]
+            from autopilot.ui.runctl import python_executable
+            self.assertEqual(cmd[0], python_executable())
+            self.assertIn("--control", cmd)
+            self.assertIn("--no-safety", cmd)
+            self.assertIn("0.700", cmd)
+            _, _, st_raw = _req(self.base + "/api/bridge/status")
+            st = json.loads(st_raw)
+            self.assertTrue(st["running"])
+            self.assertEqual(st["pid"], 424242)
+            _, _, tgt_raw = _req(self.base + "/api/bridge/targets", "POST", {"alt": 1100, "ias": None, "hdg": 45})
+            self.assertEqual(json.loads(tgt_raw)["targets"]["alt"], 1100.0)
+            control_path = Path(self.hub.bridge.control_path)
+            self.assertEqual(json.loads(control_path.read_text())["hdg"], 45.0)
+            _, _, stop_raw = _req(self.base + "/api/bridge/stop", "POST", {})
+            self.assertTrue(json.loads(stop_raw)["ok"])
+            self.assertFalse(json.loads(_req(self.base + "/api/bridge/status")[2])["running"])
+
+            # Режим Mission+ILS запускает `autopilot mission --xplane` с записью JSONL.
+            popen.reset_mock()
+            _, _, raw = _req(self.base + "/api/bridge/start", "POST", {
+                "mode": "mission", "checkpoint": "demo_run/latest.pt",
+                "ils_checkpoint": "demo_run/latest.pt", "shadow": True,
+            })
+            self.assertTrue(json.loads(raw)["ok"])
+            cmd = popen.call_args[0][0]
+            self.assertIn("mission", cmd)
+            self.assertIn("--xplane", cmd)
+            self.assertIn("--ils-checkpoint", cmd)
+            self.assertIn("--record", cmd)
+            _req(self.base + "/api/bridge/stop", "POST", {})
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            _req(self.base + "/api/bridge/start", "POST", {"checkpoint": "missing.pt"})
+        self.assertEqual(ctx.exception.code, 404)
+
+    def test_quick_eval_endpoint(self):
+        from unittest.mock import patch
+        fake_traj = {
+            "goal": {"alt_delta_m": 60.0, "spd_delta_ms": 0.0, "hdg_delta_deg": 0.0, "perturbed": False},
+            "target_h_m": 1060.0, "target_ias_ms": 55.0, "target_hdg_deg": 0.0,
+            "dt_s": 0.04, "steps": 4, "terminated": False, "truncated": True, "success": True,
+            "final_alt_err_m": 1.0, "final_spd_err_ms": 0.2, "final_hdg_err_deg": 0.3,
+            "metrics": {"alt_hold_rmse_m": 0.8, "max_roll_deg": 12.0, "overshoot_m": 2.0},
+            "series": {"t_s": [0, 1, 2, 3], "h_m": [1000, 1030, 1055, 1061], "ias_ms": [55] * 4,
+                       "phi_deg": [0, 5, 10, 2], "theta_deg": [1, 2, 1, 0]},
+        }
+
+        class _Proc:
+            returncode = 0
+            stdout = json.dumps(fake_traj)
+            stderr = ""
+
+        with patch("autopilot.ui.web.subprocess.run", return_value=_Proc()):
+            _, _, raw = _req(self.base + "/api/quick_eval", "POST", {
+                "checkpoint": "demo_run/latest.pt", "alt_delta": 60.0, "spd_delta": 0.0, "hdg_delta": 0.0,
+            })
+            self.assertTrue(json.loads(raw)["ok"])
+            deadline = time.time() + 3.0
+            job = None
+            while time.time() < deadline:
+                job = json.loads(_req(self.base + "/api/quick_eval")[2])["job"]
+                if job and not job.get("running"):
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(job)
+            self.assertTrue(job["trajectory"]["success"])
+            self.assertEqual(job["trajectory"]["metrics"]["max_roll_deg"], 12.0)
 
     def test_flight_test_trajectory_job_endpoint(self):
         from unittest.mock import patch
@@ -340,7 +350,6 @@ class GpuPollerTests(unittest.TestCase):
                 host="127.0.0.1",
                 port=0,
                 runs_dir=self.root,
-                ollama_url="http://127.0.0.1:1/v1",
                 gpu_poll_interval=0.5,
                 gpu_smooth_window=4,
             )

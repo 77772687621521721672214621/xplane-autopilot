@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -24,12 +25,18 @@ from .policy import ActorCriticNet
 Goal = Tuple[float, float, float]  # (d_alt м, d_spd м/с, d_hdg град)
 ILSScenario = Tuple[float, float, float, float, float, bool]  # (dist_m, lat_m, gs_off_m, hdg_deg, ias_ms, flare)
 
+# Сценарии этапов 5-7 ограничены энергетикой C172: за 38.4 с при IAS >= 45 м/с избыточная
+# мощность даёт ~1829 кДж (см. `python scripts/audit_goals.py`). Прежние наборы (90..220 м
+# одновременно с разгоном 8..11 м/с) требовали до 153% бюджета и были невыполнимы ни для
+# какой политики: s6 и s7 давали 0 вклада в score, а --advance-success 0.8 не достигался.
 GOAL_SUITES: Dict[int, List[Goal]] = {
     1: [(0.0, 0.0, 0.0)],
     2: [(70.0, 0.0, 0.0), (-70.0, 0.0, 0.0), (35.0, 0.0, 0.0)],
     3: [(0.0, 6.0, 0.0), (0.0, -6.0, 0.0)],
     4: [(0.0, 0.0, 60.0), (0.0, 0.0, -85.0), (0.0, 0.0, 25.0)],
-    5: [(60.0, 5.0, 90.0), (-80.0, -6.0, -120.0), (90.0, 8.0, -60.0), (-40.0, 4.0, 140.0)],
+    5: [(60.0, 5.0, 90.0), (-80.0, -6.0, -120.0), (75.0, 4.0, -60.0), (-40.0, 4.0, 140.0)],
+    6: [(70.0, 5.0, -120.0), (-100.0, -6.0, 120.0), (80.0, 4.0, -60.0), (-60.0, 5.0, 150.0)],
+    7: [(85.0, 3.0, 120.0), (-110.0, -7.0, -120.0), (65.0, 6.0, -90.0), (-80.0, 5.0, 165.0)],
 }
 
 ILS_SUITES: Dict[int, List[ILSScenario]] = {
@@ -160,6 +167,11 @@ def simulate_trajectory(
             break
 
     policy.train(was_training)
+    series = {
+        "t_s": t_s, "h_m": h_m, "ias_ms": ias_ms, "hdg_err_deg": hdg_err_deg,
+        "vz_ms": vz_ms, "phi_deg": phi_deg, "theta_deg": theta_deg,
+        "elev": elev, "ail": ail, "rud": rud, "thr": thr,
+    }
     return {
         "goal": {"alt_delta_m": goal[0], "spd_delta_ms": goal[1], "hdg_delta_deg": goal[2], "perturbed": perturbed},
         "target_h_m": round(target_h, 2),
@@ -173,19 +185,37 @@ def simulate_trajectory(
         "final_alt_err_m": round(fin_alt_err, 2),
         "final_spd_err_ms": round(fin_spd_err, 2),
         "final_hdg_err_deg": round(fin_hdg_err, 2),
-        "series": {
-            "t_s": t_s,
-            "h_m": h_m,
-            "ias_ms": ias_ms,
-            "hdg_err_deg": hdg_err_deg,
-            "vz_ms": vz_ms,
-            "phi_deg": phi_deg,
-            "theta_deg": theta_deg,
-            "elev": elev,
-            "ail": ail,
-            "rud": rud,
-            "thr": thr,
-        },
+        "metrics": trajectory_metrics(h_m, phi_deg, theta_deg, target_h, goal[0]),
+        "series": series,
+    }
+
+
+def trajectory_metrics(h_m: Sequence[float], phi_deg: Sequence[float], theta_deg: Sequence[float],
+                       target_h: float, alt_delta_m: float = 0.0) -> Dict[str, float]:
+    """Метрики удержания/перерегулирования траектории для Eval/Bench в веб-пульте."""
+    if not h_m:
+        return {}
+    err = [float(h) - float(target_h) for h in h_m]
+    n = len(err)
+    tail = err[-max(1, n // 4):]
+    rms_tail = math.sqrt(sum(e * e for e in tail) / len(tail))
+    max_alt_err = max(abs(e) for e in err)
+    # Перерегулирование: выход за цель в сторону манёвра (набор/снижение).
+    if alt_delta_m > 0:
+        overshoot = max(0.0, max(err))
+    elif alt_delta_m < 0:
+        overshoot = max(0.0, max(-e for e in err))
+    else:
+        overshoot = max_alt_err
+    max_pitch = max((abs(float(t)) for t in theta_deg), default=0.0)
+    return {
+        "alt_hold_rmse_m": round(rms_tail, 2),
+        "max_alt_err_m": round(max_alt_err, 2),
+        "overshoot_m": round(overshoot, 2),
+        "overshoot_pct": round(100.0 * overshoot / abs(alt_delta_m), 1) if alt_delta_m else 0.0,
+        "max_roll_deg": round(max((abs(float(p)) for p in phi_deg), default=0.0), 2),
+        "max_pitch_deg": round(max_pitch, 2),
+        "final_alt_err_m": round(err[-1], 2),
     }
 
 
@@ -237,6 +267,117 @@ def run_ils_scenario(
     }
 
 
+_BATCHED_ENVS: Dict[Tuple[Any, ...], GoalFlightEnv] = {}
+
+
+def _batched_eval_env(sample_env: GoalFlightEnv, n_goals: int) -> GoalFlightEnv:
+    """Среда с `n_goals * sample_env.num_envs` средами: по блоку на каждый сценарий.
+
+    Кэшируется: создание среды включает захват CUDAGraph, а eval идёт каждые N апдейтов.
+    В кэше держим только один экземпляр, чтобы не копить VRAM между этапами curriculum.
+    """
+    per = max(1, int(sample_env.num_envs))
+    total = per * int(n_goals)
+    cfg = sample_env.cfg
+    key = (total, str(sample_env.device), float(cfg.noise_scale), float(cfg.gamma),
+           bool(cfg.use_cuda_graph), tuple(cfg.start_alt_range), tuple(cfg.start_ias_range))
+    env = _BATCHED_ENVS.get(key)
+    if env is not None:
+        return env
+    fast_cfg = replace(cfg, num_envs=total)
+    env = GoalFlightEnv(cfg=fast_cfg, seed=7919)
+    _BATCHED_ENVS.clear()
+    _BATCHED_ENVS[key] = env
+    return env
+
+
+@torch.no_grad()
+def run_goals_batched(
+    policy: ActorCriticNet,
+    env: GoalFlightEnv,
+    goals: Sequence[Goal],
+    seed: int = 1234,
+    perturbed: bool = False,
+) -> List[Dict[str, float]]:
+    """Прогоняет все сценарии `goals` одновременно в одном векторном проходе.
+
+    `env.num_envs` делится на `len(goals)`: каждому сценарию достаётся свой блок сред,
+    поэтому точность оценки на сценарий та же, что при последовательном прогоне.
+    Внутри цикла нет CPU-синхронизаций (deferred-режим эпизодов), поэтому шаг идёт
+    на полной скорости GPU-графа.
+    """
+    n, dev = env.num_envs, env.device
+    g = len(goals)
+    per = n // g
+    if per < 1:
+        raise ValueError(f"нужно минимум {g} сред на {g} сценариев, получили {n}")
+    used = per * g
+    alt = torch.cat([torch.full((per,), float(a), device=dev) for a, _, _ in goals])
+    spd = torch.cat([torch.full((per,), float(b), device=dev) for _, b, _ in goals])
+    hdg = torch.cat([torch.full((per,), float(c), device=dev) for _, _, c in goals])
+
+    was_defer = env.defer_episode_info
+    env.defer_episode_info = True          # без ветвлений и sync внутри шага
+    try:
+        obs = env.reset_with_deltas(alt, spd, hdg, seed=seed, perturbed=perturbed)
+        finished = torch.zeros(n, dtype=torch.bool, device=dev)
+        success = torch.zeros(n, device=dev)
+        survived = torch.zeros(n, dtype=torch.bool, device=dev)
+        alt_err = torch.zeros(n, device=dev)
+        spd_err = torch.zeros(n, device=dev)
+        hdg_err = torch.zeros(n, device=dev)
+        for step in range(env.cfg.max_episode_steps + 2):
+            obs, _, _, _, info = env.step(policy.get_deterministic_action(obs))
+            done = info["done"]
+            if "episode_buffers" in info:                 # GPU-граф: буферы без clone
+                _, _, ep_ok, _, ep_alt, ep_spd, ep_hdg = info["episode_buffers"]
+                first = done & ~finished                  # первый финиш каждой среды
+                success = torch.where(first, ep_ok, success)
+                survived = torch.where(first, info["time_limit"] | (ep_ok > 0.5), survived)
+                alt_err = torch.where(first, ep_alt, alt_err)
+                spd_err = torch.where(first, ep_spd, spd_err)
+                hdg_err = torch.where(first, ep_hdg, hdg_err)
+                finished = finished | done
+            else:                                         # CPU / без CUDAGraph
+                ids = info["episode_ids"]
+                if ids.numel():
+                    sel = ~finished[ids]
+                    new = ids[sel]
+                    if new.numel():
+                        ok_now = info["episode_success"][sel]
+                        success[new] = ok_now
+                        survived[new] = info["time_limit"][ids][sel] | (ok_now > 0.5)
+                        alt_err[new] = info["episode_alt_err"][sel]
+                        spd_err[new] = info["episode_spd_err"][sel]
+                        hdg_err[new] = info["episode_hdg_err_deg"][sel]
+                        finished[new] = True
+            if (step + 1) % 16 == 0 and bool(finished.all()):   # редкий sync — только ранний выход
+                break
+    finally:
+        env.defer_episode_info = was_defer
+
+    def block(t: torch.Tensor) -> torch.Tensor:
+        return t[:used].reshape(g, per)
+
+    surv_b = block(survived).to(torch.float32)
+    fin_b = block(finished).to(torch.float32)
+    # Та же логика, что в run_goal: ошибки усредняем по выжившим, иначе по финишировавшим.
+    mask = torch.where(surv_b.sum(dim=1, keepdim=True) > 0, surv_b, fin_b)
+    denom = mask.sum(dim=1).clamp_min(1.0)
+
+    def agg(t: torch.Tensor) -> List[float]:
+        return ((block(t) * mask).sum(dim=1) / denom).tolist()
+
+    succ = block(success).mean(dim=1).tolist()
+    surv = surv_b.mean(dim=1).tolist()
+    a_err, s_err, h_err = agg(alt_err), agg(spd_err), agg(hdg_err)
+    return [
+        {"success": succ[i], "survival": surv[i], "alt_err_m": a_err[i],
+         "spd_err_ms": s_err[i], "hdg_err_deg": h_err[i]}
+        for i in range(g)
+    ]
+
+
 def evaluate_stages(
     policy: ActorCriticNet,
     env: Any,
@@ -245,29 +386,44 @@ def evaluate_stages(
     verbose: bool = False,
     perturbed: bool = False,
 ) -> Dict[int, Dict[str, float]]:
-    """Средние метрики по всем тестовым сценариям каждого выбранного этапа (Goal или ILS)."""
+    """Средние метрики по всем тестовым сценариям каждого выбранного этапа (Goal или ILS).
+
+    Для Goal-среды сценарии этапа прогоняются одной пачкой (`run_goals_batched`): 13
+    сценариев последовательно стоили ~52 с, пачкой — ~4 с, при том же числе сред на
+    сценарий. ILS остаётся последовательным — там сценариев мало и у каждого свой reset.
+    """
     was_training = policy.training
     policy.eval()
     is_ils = isinstance(env, ILSFlightEnv)
     out: Dict[int, Dict[str, float]] = {}
+    if not is_ils:
+        # Один векторный проход на все (этап, сценарий): шаг среды ограничен задержкой
+        # запуска ядер, поэтому 13 сценариев пачкой стоят столько же, сколько один.
+        pairs = [(s, goal) for s in stages for goal in GOAL_SUITES[s]]
+        fast = _batched_eval_env(env, len(pairs))
+        rows = run_goals_batched(policy, fast, [goal for _, goal in pairs],
+                                 seed=seed, perturbed=perturbed)
+        grouped: Dict[int, List[Dict[str, float]]] = {s: [] for s in stages}
+        for (s, goal), m in zip(pairs, rows):
+            grouped[s].append(m)
+            if verbose:
+                print(f"  stage {s} goal alt={goal[0]:+6.0f}m spd={goal[1]:+5.1f}m/s hdg={goal[2]:+6.0f}deg | "
+                      f"success={m['success']:.2f} survive={m['survival']:.2f} "
+                      f"|alt|={m['alt_err_m']:.1f}m |spd|={m['spd_err_ms']:.2f} |hdg|={m['hdg_err_deg']:.1f}deg")
+        for s in stages:
+            out[s] = {k: sum(r[k] for r in grouped[s]) / len(grouped[s]) for k in grouped[s][0]}
+        policy.train(was_training)
+        return out
+
     for s in stages:
         rows = []
-        if is_ils:
-            for gi, scen in enumerate(ILS_SUITES[s]):
-                m = run_ils_scenario(policy, env, scen, seed=seed + gi)
-                rows.append(m)
-                if verbose:
-                    print(f"  ils s{s} dist={scen[0]:.0f}m lat={scen[1]:+.0f}m flare={scen[5]} | "
-                          f"success={m['success']:.2f} survive={m['survival']:.2f} "
-                          f"|gs|={m['alt_err_m']:.1f}m |spd|={m['spd_err_ms']:.2f} |hdg|={m['hdg_err_deg']:.1f}deg")
-        else:
-            for gi, goal in enumerate(GOAL_SUITES[s]):
-                m = run_goal(policy, env, goal, seed=seed + gi, perturbed=perturbed)
-                rows.append(m)
-                if verbose:
-                    print(f"  stage {s} goal alt={goal[0]:+6.0f}m spd={goal[1]:+5.1f}m/s hdg={goal[2]:+6.0f}deg | "
-                          f"success={m['success']:.2f} survive={m['survival']:.2f} "
-                          f"|alt|={m['alt_err_m']:.1f}m |spd|={m['spd_err_ms']:.2f} |hdg|={m['hdg_err_deg']:.1f}deg")
+        for gi, scen in enumerate(ILS_SUITES[s]):
+            m = run_ils_scenario(policy, env, scen, seed=seed + gi)
+            rows.append(m)
+            if verbose:
+                print(f"  ils s{s} dist={scen[0]:.0f}m lat={scen[1]:+.0f}m flare={scen[5]} | "
+                      f"success={m['success']:.2f} survive={m['survival']:.2f} "
+                      f"|gs|={m['alt_err_m']:.1f}m |spd|={m['spd_err_ms']:.2f} |hdg|={m['hdg_err_deg']:.1f}deg")
         out[s] = {k: sum(r[k] for r in rows) / len(rows) for k in rows[0]}
     policy.train(was_training)
     return out

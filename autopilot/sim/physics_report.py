@@ -124,7 +124,9 @@ def analyse(ias: float = 55.0, alt: float = 1000.0, verbose: bool = True) -> Dic
     qS = 0.5 * RHO0 * ias * ias * ac.S
     cl = ac.mass * G / qS
     drag = qS * (ac.CD0 + ac.k_induced * cl * cl)
-    t_full = min(ac.prop_eff * ac.P_max * float(dyn._power_lapse(torch.tensor([sigma]))[0]) / tas, ac.T_static_max)
+    t_full = float(dyn._thrust_available(
+        torch.tensor([tas]), torch.tensor([sigma]), {"thrust": torch.ones(1)}
+    )[0])
     out["climb_fpm"] = (t_full - drag) * tas / (ac.mass * G) * 196.85
 
     # 5. Поведение с зажатыми рулями трима при domain randomization

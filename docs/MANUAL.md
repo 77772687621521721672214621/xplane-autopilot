@@ -11,7 +11,7 @@ part of the project).  Everything that needs real autograd (`nn`, `optim`) could
 | Compilation of every file | done |
 | Supervisor safety, live-parameter validation, metric aggregation, checkpoint metadata, dashboard feed, process manager | **executed, passing** (no torch needed) |
 | Aircraft physics: trim, flight modes, control polarity, settling; reset modes; observation; reward terms | **executed, passing** with the numpy stand-in (`python -m autopilot.sim.physics_report`) |
-| TUI (all 7 tabs, editing, live commands, kill/quit dialogs) | driven in a pseudo-terminal, works |
+| TUI (all 6 tabs, editing, live commands, kill/quit dialogs) | driven in a pseudo-terminal, works |
 | Squashed-Gaussian policy, PPO update, trainer, checkpoint resume, **rollback**, evaluation | tests are written (`tests/test_pipeline.py`) but **never executed** — they are *skipped*, not faked, without torch |
 | P100 compatibility | **static only**: checked against PyTorch's official release notice; never run on a GPU |
 | Any training run | **not started**; nothing here shows the aircraft learns to fly |
@@ -148,7 +148,6 @@ Everything is on the keyboard.  **`?` shows the key map inside the UI.**
 5. **Runs** — all runs in `runs/`.  `Enter` attaches, `R` resumes the selected run from its `latest.pt`,
    `N` prepares a new run.
 6. **Logs** — live `train.log`.  `f` toggles follow, arrows / `PgUp` / `PgDn` scroll, `End` follows.
-7. **Agent** — audit log of the LLM supervisor (section 10): its reasoning, each proposed action, applied or rejected.
 
 ### Typical session
 
@@ -194,9 +193,8 @@ runs/<name>/
   train.log               console output of the trainer
   metrics.jsonl           per-update metrics, evaluations, events (one JSON object per line)
   status.json             live state, read by the UI
-  control.jsonl           commands sent by the UI / agent (pause, stage, set, reward, load, ...)
+  control.jsonl           commands sent by the UI (pause, stage, set, reward, load, ...)
   changes.jsonl           trainer's record of every live change: old / proposed / applied, source, reason, accepted or not
-  agent.jsonl             audit log of the LLM supervisor (written by the agent)
   autopilot_weights.pt    weights of the best checkpoint (deployment file)
   checkpoints/latest.pt   full state: model, optimizer, counters, reward statistics  (resume)
   checkpoints/best.pt     best evaluation score in the current stage
@@ -287,42 +285,10 @@ are always consistent with each other.  `autopilot_weights.pt` (best checkpoint,
 
 ---
 
-## 10. Letting a local LLM (Qwen2.5-Coder-14B Q4) supervise training
+## 10. Reward-weight suggestions in the web UI
 
-The model gets **tools, not a shell**: it cannot execute shell commands or Python, edit raw network weights, or touch
-files outside the run.  Each cycle (default 5 min) it sees a JSON summary and answers with one JSON object of actions.
-
-**Safety design**
-* **Dry-run is the default.**  Real changes need `--apply` *and* typing `APPLY` at a prompt (`--yes` skips the prompt for
-  scripts).  Without authorization even `apply=True` calls are validated and logged only.
-* **The trainer reports the truth.**  `status.json` contains the *current value of every tunable* (`params`,
-  `reward_weights`).  A proposal is **rejected** if the current value is missing, or the status is older than 15 min.
-* **Two validation layers with the same rules** (`rl/live.py`): the agent tool layer *and* the trainer itself.  A forged
-  `control.jsonl` line is rejected by the trainer too.  Rules: known name only; correct type (booleans are not numbers;
-  strings, `None`, lists rejected); finite (no NaN / ∞); inside the permitted range of that parameter; for agent changes a
-  **maximum change factor per proposal** (e.g. `lr` ×3, `ent_coef` ×3, `clip_coef` ×1.5, `target_kl` ×2, `vf_coef` ×2,
-  reward weights ×2 — so `ent_coef 0.005→0.05`, `clip_coef 0.2→0.4`, `target_kl 0.03→0.1` are all rejected) and **at least 5 PPO
-  updates between agent changes of the same value**, plus a time cooldown.
-* **Audit**: `agent.jsonl` records every proposal (accepted or rejected) with old / proposed / applied value and reason;
-  `changes.jsonl` is the trainer's own record.  Tab 7 shows the agent log.
-* Tunables: `lr, clip_coef, ent_coef, target_kl, vf_coef, advance_success, min_stage_steps, mix_current, eval_interval,
-  save_interval, auto_curriculum`, all reward weights, stage, pause / resume / evaluate / save, **rollback to a checkpoint**
-  (restores the complete consistent state, section 7b).  `stop` only with `--allow-stop`.
-
-Serve the model through an OpenAI-compatible endpoint, for example:
-
-```bash
-llama-server -m qwen2.5-coder-14b-instruct-q4_k_m.gguf -c 8192 --port 8080 -ngl 99   # llama.cpp
-# or Ollama:  ollama pull qwen2.5-coder:14b     (endpoint http://127.0.0.1:11434/v1)
-```
-
-A 14B Q4 model needs ~9–10 GB of memory: **do not put it on the P100 that is training**.  Use another GPU, the CPU (slow but
-fine for a 5-minute cadence) or another machine (`--url`).
-
-```bash
-python -m autopilot agent --run <name> --url http://127.0.0.1:8080/v1 --model qwen2.5-coder-14b-instruct          # DRY-RUN
-python -m autopilot agent --run <name> --url http://127.0.0.1:11434/v1 --model qwen2.5-coder:14b --apply          # asks for APPLY
-```
-
-Run dry-run for a day first.  A 14B model is a mediocre RL tuner, and changing reward weights mid-run shifts the value-function
-scale (a transient).  The tool layer and loop are tested against a fake LLM server; no real Qwen model was used.
+The web dashboard reads the last `reward_terms` from `metrics.jsonl` and the latest eval score, then proposes
+small, bounded reward-weight changes (within `REWARD_BOUNDS`). It never applies them automatically: press
+«Прогноз весов» to see suggestions and «Применить прогноз» (or edit the inputs and press «Применить введённые»)
+to send them as `reward` commands through `control.jsonl`. The trainer validates every value against
+`rl/live.py` before applying.

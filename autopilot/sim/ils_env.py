@@ -241,7 +241,7 @@ class ILSFlightEnv(_VectorEnvBase):
             dec = max(1, int(self.cfg.decimation))
             self._g_act = torch.zeros(n, ACT_DIM, device=dev, dtype=f32)
             self._g_norm = torch.empty(dec * 3 + 36, n, device=dev, dtype=f32)
-            self._g_unif = torch.empty(40, n, device=dev, dtype=f32)
+            self._g_unif = torch.empty(42, n, device=dev, dtype=f32)
             self._ensure_cuda_graph(preserve_state=False)
 
         self._reset_idx(torch.arange(n, device=dev))
@@ -532,13 +532,13 @@ class ILSFlightEnv(_VectorEnvBase):
         h_start = ((dist + TDZ_N_M) * GS_TAN + gs_off).clamp_min(25.0)
         pert = (unif[7] < c.perturbed_fraction).to(torch.float32) * 0.3
 
-        dyn.reset_masked(mask, h_center=h_start, ias_center=v_start, perturbed=pert, unif_28=unif[8:36], turb_noise=turb)
+        dyn.reset_masked(mask, h_center=h_start, ias_center=v_start, perturbed=pert, unif_28=unif[8:38], turb_noise=turb)
         # Сдвигаем координаты старта на траверз ВПП и задаём ветер этапа
         n_new = -dist
         e_new = lat
         psi_new = c.rwy_heading_rad + hdg
-        w_spd = tab[:, 7] * unif[36]
-        w_dir = unif[37] * (2.0 * math.pi)
+        w_spd = tab[:, 7] * unif[38]
+        w_dir = unif[39] * (2.0 * math.pi)
         dyn.state[:, I_N] = torch.where(mask, n_new, dyn.state[:, I_N])
         dyn.state[:, I_E] = torch.where(mask, e_new, dyn.state[:, I_E])
         dyn.state[:, 8] = torch.where(mask, psi_new, dyn.state[:, 8])

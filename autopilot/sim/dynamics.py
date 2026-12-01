@@ -55,7 +55,19 @@ A_ELEV, A_AIL, A_RUD, A_THR = 0, 1, 2, 3
 
 @dataclass
 class AircraftParams:
-    """Номинальные параметры Cessna 172SP (при переносе в X-Plane подгоняются под конкретную модель)."""
+    """Номинальные параметры Cessna 172S Skyhawk SP (авионика G1000 — это приборы,
+    аэродинамический планер тот же C172S). При переносе в X-Plane 11 под конкретную
+    модель Cessna 172SP G1000 допуски компенсируются domain randomization рулей/тяги
+    и масштабами --elev-scale/--ail-scale/--rud-scale в мосте.
+
+    Сверка с Cessna 172S (POH):
+      * MTOW 1157 кг, типичная полётная масса с пилотом и ~50% топливом ~1040 кг —
+        здесь 1100 кг (ближе к верхней границе загрузки; DR рандомизирует +-10%);
+      * площадь крыла 16.17 м^2 (174 кв.фут), размах 10.97 м (36 фут), САХ 1.49 м;
+      * Lycoming IO-360-L2A 180 л.с. = 134 кВт, фикс. шаг винта;
+      * Vs ~47-53 KIAS -> stall_airspeed в среде стоит 30 м/с (~58 KIAS) как запас;
+      * углы рулей: elev +28/-23°, ail +20/-15°, rud +-16° (средние значения здесь).
+    """
 
     # Масса, моменты инерции и геометрия крыла
     mass: float = 1100.0          # кг
@@ -113,6 +125,10 @@ class AircraftParams:
     # Силовая установка (винт фикс. шага + 180 л.с. Lycoming IO-360)
     P_max: float = 134_000.0      # Вт
     prop_eff: float = 0.80
+    # КПД винта падает с ростом скорости (advance ratio). Без этого модель
+    # давала одинаковую тягу на 10 и 60 м/с и слишком легко разгонялась.
+    prop_eff_lapse: float = 0.10  # относительные потери при V_prop_ref
+    V_prop_ref: float = 80.0      # м/с, опорная скорость для lapse
     T_static_max: float = 2800.0  # Н
     V_thrust_floor: float = 10.0  # м/с, чтобы тяга не улетала в бесконечность на малых скоростях
 
@@ -133,19 +149,25 @@ class DynamicsConfig:
     init_ias_jitter_ms: float = 5.0
     random_heading: bool = True
 
-    # Domain randomization (относительные доли, домножаются на `dr_scale`)
+    # Domain randomization (относительные доли, домножаются на `dr_scale`).
+    # Для Sim-to-Real важнее не «косметический» разброс +-15%, а широкий диапазон
+    # эффективности рулей: в X-Plane 11 та же нормализованная команда даёт заметно
+    # больший момент, чем в номинальной модели. Поэтому aileron/elevator/rudder
+    # сэмплируются независимо в [dr_surface_effect_min, dr_surface_effect_max]
+    # (0.4..1.4), а демпфирование p/q/r и тяга получают собственный коридор.
     dr_scale: float = 1.0
     dr_mass: float = 0.10
     dr_cl_alpha: float = 0.10
     dr_cd0: float = 0.15
     dr_cm0_offset: float = 0.015         # аддитивный сдвиг Cm0
     dr_cm_alpha: float = 0.15
-    dr_ctrl_effectiveness: float = 0.15
+    dr_surface_effect_min: float = 0.40  # множитель эффективности элеронов/РВ/РН
+    dr_surface_effect_max: float = 1.40
     dr_cn_beta: float = 0.15
     dr_adverse_yaw: float = 0.25
-    dr_roll_damping: float = 0.15
-    dr_tau: float = 0.25
-    dr_thrust: float = 0.10
+    dr_rate_damping: float = 0.35        # Clp/Cmq/Cnr: 0.65..1.35
+    dr_tau: float = 0.35                 # инерция приводов (лаг первого порядка)
+    dr_thrust: float = 0.20              # тяга двигателя: 0.8..1.2
 
     # Ветер и турбулентность
     wind_mean_max_ms: float = 4.0
@@ -192,16 +214,20 @@ class BatchedFlightDynamics:
         self.gust_sigma = torch.zeros(n, 1, device=dev, dtype=f32)
         self.diverged = torch.zeros(n, device=dev, dtype=torch.bool)
 
-        # Множители параметров для каждой среды (domain randomization)
-        self.prm: Dict[str, torch.Tensor] = {
-            k: torch.ones(n, device=dev, dtype=f32)
-            for k in (
-                "mass", "cla", "cd0", "cma", "eff_e", "eff_a", "eff_r",
-                "cnb", "cnda", "clp", "thrust",
-            )
-        }
-        self.prm["cm0_off"] = torch.zeros(n, device=dev, dtype=f32)
+        # Множители параметров для каждой среды (domain randomization) в едином буфере [N, 14]
+        _prm_keys = (
+            "mass", "cla", "cd0", "cma", "eff_e", "eff_a", "eff_r",
+            "cnb", "cnda", "clp", "thrust", "cm0_off", "cmq", "cnr",
+        )
+        self.prm_tensor = torch.ones(n, len(_prm_keys), device=dev, dtype=f32)
+        self.prm_tensor[:, 11].zero_()
+        self.prm: Dict[str, torch.Tensor] = {k: self.prm_tensor[:, i] for i, k in enumerate(_prm_keys)}
         self._env_all = torch.arange(n, device=dev, dtype=torch.long)
+
+        self._cuda_ext = None
+        if dev.type == "cuda" and self.ac == AircraftParams():
+            from .cuda_ext import get_cuda_dynamics_ext
+            self._cuda_ext = get_cuda_dynamics_ext()
 
         self.reset()
 
@@ -224,6 +250,25 @@ class BatchedFlightDynamics:
 
     def _power_lapse(self, sigma: torch.Tensor) -> torch.Tensor:
         return (1.1324 * sigma - 0.1324).clamp(0.1, 1.0)
+
+    def _thrust_available(
+        self,
+        tas: torch.Tensor,
+        sigma: torch.Tensor,
+        prm: Dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """Располагаемая тяга винта с учётом плотности и падения КПД по скорости.
+
+        Единая формула для трима и правых частей: если менять её только в одном
+        месте, трим перестаёт быть балансом и появляется ложный «горб» тяги.
+        """
+        a = self.ac
+        advance_ratio = (tas / max(a.V_prop_ref, 1e-3)).clamp(0.0, 1.5)
+        eta = (a.prop_eff * (1.0 - a.prop_eff_lapse * advance_ratio * advance_ratio)).clamp_min(0.55 * a.prop_eff)
+        t_avail = (
+            eta * a.P_max * self._power_lapse(sigma) / tas.clamp_min(a.V_thrust_floor)
+        ).clamp(max=a.T_static_max)
+        return t_avail * prm["thrust"]
 
     def trim_for_params(self, ias: torch.Tensor, h: torch.Tensor, prm: Dict[str, torch.Tensor]):
         """
@@ -249,10 +294,8 @@ class BatchedFlightDynamics:
         de = -(cm0 + cma * alpha) / a.Cmde              # отклонение РВ для Cm = 0 (рад)
         elev = (de / (a.max_elev * prm["eff_e"])).clamp(-1.0, 1.0)
         thrust = drag * torch.cos(alpha) - lift * torch.sin(alpha) + W * torch.sin(alpha)   # баланс по X
-        t_avail = (
-            a.prop_eff * a.P_max * self._power_lapse(sigma) / tas.clamp_min(a.V_thrust_floor)
-        ).clamp(max=a.T_static_max) * prm["thrust"]
-        thr = (thrust / t_avail).clamp(0.0, 1.0)
+        t_avail = self._thrust_available(tas, sigma, prm)
+        thr = (thrust / t_avail.clamp_min(1e-6)).clamp(0.0, 1.0)
         return alpha, elev, thr
 
     def trim(self, ias: torch.Tensor, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -294,17 +337,26 @@ class BatchedFlightDynamics:
         def scale(frac: float) -> torch.Tensor:
             return 1.0 + next_u(-frac * dr, frac * dr)
 
+        def spread(lo: float, hi: float) -> torch.Tensor:
+            """U(lo, hi) при dr_scale=1, ровно 1.0 при dr_scale=0 (номинальный самолёт)."""
+            return 1.0 + dr * (next_u(lo, hi) - 1.0)
+
         prm_new = {
             "mass": scale(c.dr_mass),
             "cla": scale(c.dr_cl_alpha),
             "cd0": scale(c.dr_cd0),
             "cma": scale(c.dr_cm_alpha),
-            "eff_e": scale(c.dr_ctrl_effectiveness),
-            "eff_a": scale(c.dr_ctrl_effectiveness),
-            "eff_r": scale(c.dr_ctrl_effectiveness),
+            # Рули рандомизируются независимо: X-Plane может дать и «вялый», и
+            # «перекомпенсированный» самолёт; политика не должна полагаться на
+            # одну калибровку эффективности.
+            "eff_e": spread(c.dr_surface_effect_min, c.dr_surface_effect_max),
+            "eff_a": spread(c.dr_surface_effect_min, c.dr_surface_effect_max),
+            "eff_r": spread(c.dr_surface_effect_min, c.dr_surface_effect_max),
             "cnb": scale(c.dr_cn_beta),
             "cnda": scale(c.dr_adverse_yaw),
-            "clp": scale(c.dr_roll_damping),
+            "clp": scale(c.dr_rate_damping),
+            "cmq": scale(c.dr_rate_damping),
+            "cnr": scale(c.dr_rate_damping),
             "thrust": scale(c.dr_thrust),
             "cm0_off": next_u(-c.dr_cm0_offset * dr, c.dr_cm0_offset * dr),
         }
@@ -495,10 +547,10 @@ class BatchedFlightDynamics:
         Cl = ac.Clb * beta + ac.Clp * prm["clp"] * phat + ac.Clr * rhat + ac.Clda * da + ac.Cldr * dr
         Cm = (
             ac.Cm0 + prm["cm0_off"] + ac.Cma * prm["cma"] * alpha
-            + ac.Cmq * qhat + ac.Cmde * de
+            + ac.Cmq * prm["cmq"] * qhat + ac.Cmde * de
         )
         Cn = (
-            ac.Cnb * prm["cnb"] * beta + ac.Cnp * phat + ac.Cnr * rhat
+            ac.Cnb * prm["cnb"] * beta + ac.Cnp * phat + ac.Cnr * prm["cnr"] * rhat
             + ac.Cnda * prm["cnda"] * da + ac.Cndr * dr
         )
 
@@ -507,10 +559,7 @@ class BatchedFlightDynamics:
         Lift, Drag, Side = qS * CL, qS * CD, qS * CY
 
         # Тяга: на крейсере ограничена мощностью, у земли/на малой скорости — статическим упором
-        t_avail = (
-            ac.prop_eff * ac.P_max * self._power_lapse(sigma) / Va.clamp_min(ac.V_thrust_floor)
-        ).clamp(max=ac.T_static_max)
-        T = thr * t_avail * prm["thrust"]
+        T = thr * self._thrust_available(Va, sigma, prm)
 
         # Перевод подъёмной силы и сопротивления из скоростной СК в связанную
         ca, sa = torch.cos(alpha), torch.sin(alpha)
@@ -565,6 +614,17 @@ class BatchedFlightDynamics:
     @torch.no_grad()
     def step_with_noise(self, action: torch.Tensor, wind_noise: torch.Tensor) -> None:
         """Шаг физики с предвыделенным шумом ветра и in-place обновлением состояния (для CUDAGraph)."""
+        if self._cuda_ext is not None and self.state.is_cuda:
+            c = self.cfg
+            self._cuda_ext.rk4_step_cuda(
+                self.state, self.act, self.tau,
+                self.wind_mean, self.wind_turb, self.gust_sigma,
+                self.prm_tensor, action.contiguous(), wind_noise.contiguous(), self.diverged,
+                float(self.dt), float(c.gust_tau_s), float(c.v_air_min),
+                float(c.max_body_speed), float(c.max_body_rate),
+            )
+            return
+
         a = action.clamp(-1.0, 1.0)
         target = torch.stack(
             [a[:, A_ELEV], a[:, A_AIL], a[:, A_RUD], 0.5 * (a[:, A_THR] + 1.0)], dim=-1

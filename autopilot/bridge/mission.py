@@ -18,6 +18,7 @@ import math
 import time
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -38,7 +39,17 @@ from ..sim.ils_env import (
     RWY_HALF_WIDTH_M,
     TDZ_N_M,
 )
-from .xplane import XPlaneUDPClient, check_safety_envelope, xplane_raw_to_si
+from .xplane import (
+    XPC_PORT,
+    BridgeConfig,
+    ControlSmoother,
+    check_safety_envelope,
+    make_udp_client,
+    no_telemetry_hint,
+    throttle_action,
+    transport_label,
+    xplane_raw_to_si,
+)
 
 
 class MissionPhase(str, Enum):
@@ -363,30 +374,55 @@ def run_xplane_mission(
     rwy_hdg_deg: float = 0.0,
     device: Optional[str] = None,
     max_steps: int = 0,
+    transport: str = "auto",
+    xpc_port: int = XPC_PORT,
+    elev_scale: float = 1.00,
+    ail_scale: float = 0.85,
+    rud_scale: float = 0.65,
+    smooth_tau: float = 0.10,
+    smooth_rate: float = 3.0,
+    safety: bool = True,
+    record: Optional[str] = None,
 ) -> None:
-    """Подключает единого диспетчера миссии к X-Plane 11 по UDP (RREF/DREF)."""
+    """Подключает единого диспетчера миссии к X-Plane 11 по UDP (RREF/DREF или плагин XPlaneConnect)."""
     configure_fp32_eager()
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     goal_net = ActorCriticNet.from_checkpoint(goal_ckpt, dev)
     ils_net = ActorCriticNet.from_checkpoint(ils_ckpt, dev) if ils_ckpt else None
-    client = XPlaneUDPClient(host, port, local_port)
+    client, channel_kind = make_udp_client(host, port, local_port, transport, xpc_port)
     client.subscribe(hz)
     pilot = MissionPilot(goal_net, ils_net, MissionConfig(rwy_heading_deg=rwy_hdg_deg, rwy_elev_m=rwy_elev_m), device=dev)
 
     dt = 1.0 / max(1, hz)
     rwy_rad = rwy_hdg_deg * DEG
-    print(f"[mission] X-Plane {host}:{port} | shadow={shadow} | rwy=({rwy_n:.0f},{rwy_e:.0f}) hdg={rwy_hdg_deg:.0f}°", flush=True)
+    bridge_cfg = BridgeConfig(elev_scale=elev_scale, ail_scale=ail_scale, rud_scale=rud_scale,
+                              smooth_tau=smooth_tau, smooth_rate=smooth_rate, safety=safety,
+                              record=record)
+    smoother = ControlSmoother(bridge_cfg, dt)
+    if record:
+        Path(record).parent.mkdir(parents=True, exist_ok=True)
+    record_fp = open(record, "a", encoding="utf-8") if record else None
+    channel = transport_label(channel_kind, host, port, local_port, xpc_port)
+    print(f"[mission] X-Plane {channel} | shadow={shadow} | rwy=({rwy_n:.0f},{rwy_e:.0f}) hdg={rwy_hdg_deg:.0f}°", flush=True)
     if not shadow:
         client.set_override(True)
     step = 0
+    t_start = time.time()
+    last_warn = 0.0
     try:
         while not max_steps or step < max_steps:
             t0 = time.time()
             raw = client.poll()
             if not client.ready():
+                now = time.time()
+                if now - t_start > 3.0 and now - last_warn > 30.0:
+                    last_warn = now
+                    print(no_telemetry_hint(channel_kind, xpc_port), flush=True)
                 time.sleep(dt)
                 continue
             si = xplane_raw_to_si(raw)
+            if not smoother.initialized:
+                smoother.reset(*si["ctrl"])
             # X-Plane OpenGL: local_x = East (+), local_z = South (+) => North = -local_z
             n_world = -float(raw.get("local_z", 0.0))
             e_world = float(raw.get("local_x", 0.0))
@@ -395,15 +431,29 @@ def run_xplane_mission(
             e_pos = -dn * math.sin(rwy_rad) + de * math.cos(rwy_rad)
             on_ground = (si["h"] - rwy_elev_m) <= 0.6
 
-            reason = check_safety_envelope(si, min_h=-5.0 if pilot.phase in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE, MissionPhase.ROLLOUT) else 50.0)
+            reason = (check_safety_envelope(si, min_h=-5.0 if pilot.phase in
+                                             (MissionPhase.ILS_APPROACH, MissionPhase.FLARE, MissionPhase.ROLLOUT) else 50.0)
+                      if safety else None)
             if reason and not shadow:
                 print(f"[mission] АВАРИЙНЫЙ СБРОС override: {reason}", flush=True)
                 client.set_override(False)
                 break
 
             cmd, phase = pilot.step_command(si, n_pos, e_pos, on_ground)
-            if not shadow:
-                client.send_controls(cmd[0], cmd[1], cmd[2], cmd[3])
+            if shadow:
+                sent = list(si["ctrl"])
+            else:
+                sent = list(smoother.update(cmd[0], cmd[1], cmd[2], cmd[3]))
+                client.send_controls(sent[0], sent[1], sent[2],
+                                     throttle_action(sent[3], bridge_cfg.throttle_idle, bridge_cfg.throttle_gamma))
+            if record_fp is not None:
+                record_fp.write(json.dumps({
+                    "time": time.time(), "step": step, "transport": channel_kind,
+                    "mode": "mission_shadow" if shadow else "mission_control",
+                    "phase": phase.value, "sent": sent, "cmd": list(cmd),
+                    "telemetry": si,
+                }, default=float) + "\n")
+                record_fp.flush()
             if step % max(1, hz) == 0:
                 print(f"[mission:{phase.value}] agl={si['h']-rwy_elev_m:5.1f}м N={n_pos:6.0f}м E={e_pos:+5.1f}м ias={si['ias']:4.1f}м/с", flush=True)
             step += 1
@@ -413,6 +463,8 @@ def run_xplane_mission(
     except KeyboardInterrupt:
         print("\n[mission] остановлено оператором.", flush=True)
     finally:
+        if record_fp is not None:
+            record_fp.close()
         client.close()
 
 
@@ -424,6 +476,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=49000)
     ap.add_argument("--local-port", type=int, default=49005)
+    ap.add_argument("--transport", choices=("auto", "rref", "xpc"), default="auto",
+                    help="канал связи: auto (RREF, затем плагин XPlaneConnect), rref, xpc (работает при --disable_networking)")
+    ap.add_argument("--xpc-port", type=int, default=XPC_PORT,
+                    help=f"UDP-порт плагина XPlaneConnect (по умолчанию {XPC_PORT})")
     ap.add_argument("--hz", type=int, default=25)
     ap.add_argument("--control", action="store_true", help="Активное управление X-Plane (иначе только --shadow)")
     ap.add_argument("--dist", type=float, default=4800.0)
@@ -431,6 +487,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--hdg", type=float, default=-25.0)
     ap.add_argument("--crosswind", type=float, default=5.0)
     ap.add_argument("--device", default=None)
+    ap.add_argument("--elev-scale", type=float, default=1.00)
+    ap.add_argument("--ail-scale", type=float, default=0.85)
+    ap.add_argument("--rud-scale", type=float, default=0.65)
+    ap.add_argument("--smooth-tau", type=float, default=0.10)
+    ap.add_argument("--smooth-rate", type=float, default=3.0)
+    ap.add_argument("--no-safety", action="store_true", help="отключить аварийный сброс override")
+    ap.add_argument("--record", default=None, help="JSONL с телеметрией/рулями для plot")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--json-out", default=None, help="Сохранить полную траекторию миссии в JSON-файл")
     args = ap.parse_args(argv)
@@ -439,7 +502,11 @@ def main(argv: Optional[List[str]] = None) -> None:
         if not args.goal_checkpoint:
             raise ValueError("--goal-checkpoint is required with --xplane")
         run_xplane_mission(args.goal_checkpoint, args.ils_checkpoint, host=args.host, port=args.port,
-                           local_port=args.local_port, hz=args.hz, shadow=not args.control, device=args.device)
+                           local_port=args.local_port, hz=args.hz, shadow=not args.control, device=args.device,
+                           transport=args.transport, xpc_port=args.xpc_port,
+                           elev_scale=args.elev_scale, ail_scale=args.ail_scale, rud_scale=args.rud_scale,
+                           smooth_tau=args.smooth_tau, smooth_rate=args.smooth_rate,
+                           safety=not args.no_safety, record=args.record)
         return
 
     res = simulate_mission_trajectory(

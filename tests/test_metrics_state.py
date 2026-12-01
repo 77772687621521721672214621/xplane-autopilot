@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from autopilot.rl.config import KL_LR_MAX, KL_LR_MIN, adapt_lr_factor
 from autopilot.rl.metrics import MetricAccumulator, should_stop_kl
 from autopilot.rl.state import ACTION_DIST, CKPT_VERSION, CheckpointError, TrainState, check_meta
 from autopilot.ui.runctl import RunManager
@@ -32,6 +33,31 @@ class MetricsTests(unittest.TestCase):
         for kl in (0.001, 0.002, 0.2, 0.001):                  # один шумный мини-батч не срывает эпоху
             epoch.add({"approx_kl": kl}, 1.0)
         self.assertFalse(should_stop_kl(epoch.mean()["approx_kl"], 0.1))
+
+
+class KLLrControllerTests(unittest.TestCase):
+    """KL-контроллер lr: политика не должна ни стоять на месте, ни перегреваться."""
+
+    def test_raises_lr_when_kl_far_below_target(self):
+        # Реальный случай прогонов goalpilot_s3: approx_kl 0.0001 при target 0.02.
+        self.assertGreater(adapt_lr_factor(0.0001, 0.02), 1.0)
+        self.assertAlmostEqual(adapt_lr_factor(0.0001, 0.02), 1.5)
+
+    def test_lowers_lr_when_kl_over_target(self):
+        self.assertLess(adapt_lr_factor(0.05, 0.02), 1.0)
+
+    def test_keeps_lr_inside_the_band(self):
+        self.assertEqual(adapt_lr_factor(0.02, 0.02), 1.0)
+        self.assertEqual(adapt_lr_factor(0.025, 0.02), 1.0)
+        self.assertEqual(adapt_lr_factor(0.014, 0.02), 1.0)
+
+    def test_disabled_and_non_finite(self):
+        self.assertEqual(adapt_lr_factor(1e-6, 0.0), 1.0)          # target_kl = 0 выключает контроллер
+        self.assertEqual(adapt_lr_factor(float("nan"), 0.02), 1.0)
+
+    def test_clamps_are_sane(self):
+        self.assertLess(KL_LR_MIN, 3e-4)
+        self.assertGreaterEqual(KL_LR_MAX, 1e-3)
 
 
 class StateTests(unittest.TestCase):

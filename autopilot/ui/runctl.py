@@ -27,6 +27,26 @@ from ..rl.config import to_argv
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+def python_executable() -> str:
+    """Интерпретатор для дочерних процессов (мост/eval/train).
+
+    Веб-пульт не требует torch и может быть запущен системным `python`, а мост,
+    eval и обучение — требуют. Поэтому дочерние процессы всегда запускаем
+    интерпретатором проекта (`.venv/bin/python`), а не тем, чем стартовал web.
+    Переопределение: `AUTOPILOT_PYTHON=/path/to/python`.
+    """
+    explicit = os.environ.get("AUTOPILOT_PYTHON", "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.exists() and os.access(p, os.X_OK):
+            return str(p)
+    for rel in (".venv/bin/python", "venv/bin/python"):
+        p = PROJECT_ROOT / rel
+        if p.exists() and os.access(p, os.X_OK):
+            return str(p)
+    return sys.executable
+
+
 def pid_alive(pid: int) -> bool:
     """True, если процесс с данным PID существует и не является зомби."""
     if pid <= 0:
@@ -141,7 +161,7 @@ class RunManager:
             run_dir = self.runs_dir / name
             run_dir.mkdir(parents=True, exist_ok=True)
 
-            argv = [sys.executable, "-u", "-m", "autopilot", "train"] + to_argv(values)
+            argv = [python_executable(), "-u", "-m", "autopilot", "train"] + to_argv(values)
             env = dict(os.environ)
             env["PYTHONPATH"] = str(PROJECT_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
             # Закрываем файловый дескриптор лога в родителе сразу после fork, чтобы не утекали FD

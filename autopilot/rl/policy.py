@@ -98,6 +98,41 @@ class ActorCriticNet(nn.Module):
         entropy = (0.5 + _HALF_LOG_2PI + log_std + log_one_minus_tanh_sq(u_s)).sum(-1)
         return torch.tanh(raw_action), log_prob, entropy, value, raw_action
 
+    def actor_params(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """(mean, log_std) без головы критика — для якорной KL на мини-батче."""
+        feat = self.backbone(obs)
+        mean = self.actor_mean(feat)
+        log_std = self.log_std.clamp(self.LOG_STD_MIN, self.LOG_STD_MAX).expand_as(mean)
+        return mean, log_std
+
+    def evaluate_actions(
+        self, obs: torch.Tensor, raw_action: torch.Tensor, entropy_mode: str = "mc"
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """log π(a|s), энтропия и V(s) за ОДИН проход по стволу (для ppo_update).
+
+        Возвращает (log_prob, entropy, value, mean, log_std).
+
+        `entropy_mode`:
+          * "mc" — Монте-Карло оценка энтропии tanh-сжатой гауссианы: сэмпл u_s ~ N(mean, std)
+            и член log(1 - tanh²u). Именно tanh-якобиан делает энтропию НЕмонотонной по
+            log_std: при насыщении tanh она падает, поэтому бонус за энтропию не разгоняет
+            sigma бесконечно. Замер: на P100 этот путь стоит ~1% времени апдейта.
+          * "analytic" — sum(log_std), то есть энтропия гауссианы ДО tanh. Дешевле на ~1%,
+            но у неё нет ограничителя: с положительным ent_coef log_std растёт линейно
+            по апдейтам (наблюдали -3.97 → -2.52 за 130 апдейтов, std 0.42 → 0.55), и на
+            длинном прогоне политика становится слишком шумной. Только для экспериментов.
+        """
+        mean, log_std, value = self.forward(obs)
+        std = log_std.exp()
+        log_gauss = -0.5 * ((raw_action - mean) / std) ** 2 - log_std - _HALF_LOG_2PI
+        log_prob = (log_gauss - log_one_minus_tanh_sq(raw_action)).sum(-1)
+        if entropy_mode == "analytic":
+            entropy = log_std.sum(-1)
+        else:
+            u_s = mean + std * torch.randn_like(mean)
+            entropy = (0.5 + _HALF_LOG_2PI + log_std + log_one_minus_tanh_sq(u_s)).sum(-1)
+        return log_prob, entropy, value, mean, log_std
+
     @torch.no_grad()
     def get_deterministic_action(self, obs) -> torch.Tensor:
         """Детерминированное действие tanh(mean) для оценки качества политики."""
