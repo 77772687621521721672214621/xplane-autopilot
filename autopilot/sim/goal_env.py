@@ -116,7 +116,7 @@ class GoalEnvConfig:
     start_alt_range: Tuple[float, float] = (600.0, 1800.0)
     start_ias_range: Tuple[float, float] = (48.0, 62.0)
     alt_limits: Tuple[float, float] = (300.0, 3500.0)
-    spd_limits: Tuple[float, float] = (42.0, 66.0)
+    spd_limits: Tuple[float, float] = (42.0, 62.0)
 
     # Шум датчиков, смещение нуля (bias) на эпизод и задержка команд для Sim-to-Real к X-Plane
     noise_scale: float = 1.0

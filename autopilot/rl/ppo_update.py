@@ -10,7 +10,7 @@ ppo_update.py
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import torch
 import torch.nn as nn
@@ -18,7 +18,21 @@ import torch.nn as nn
 from .metrics import MetricAccumulator, should_stop_kl
 
 
-def ppo_update(policy: nn.Module, optimizer: torch.optim.Optimizer, batch: Dict[str, torch.Tensor], hp: Any) -> Dict[str, float]:
+def _gaussian_kl(mean_a: torch.Tensor, log_std_a: torch.Tensor,
+                 mean_b: torch.Tensor, log_std_b: torch.Tensor) -> torch.Tensor:
+    """KL(A || B) для диагональных гауссовых распределений (якорь A -> текущая политика B)."""
+    var_a = (2.0 * log_std_a).exp()
+    var_b = (2.0 * log_std_b).exp()
+    return ((log_std_b - log_std_a) + (var_a + (mean_a - mean_b) ** 2) / (2.0 * var_b) - 0.5).sum(dim=-1)
+
+
+def ppo_update(
+    policy: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    batch: Dict[str, torch.Tensor],
+    hp: Any,
+    anchor_policy: Optional[nn.Module] = None,
+) -> Dict[str, float]:
     obs, raw, old_logp = batch["obs"], batch["raw_action"], batch["logp"]
     adv, ret, old_val = batch["adv"], batch["ret"], batch["value"]
     B = obs.shape[0]
@@ -47,6 +61,12 @@ def ppo_update(policy: nn.Module, optimizer: torch.optim.Optimizer, batch: Dict[
             v_loss = 0.5 * ((new_val - ret[idx]) ** 2).mean()
             ent = entropy.mean()
             loss = pg_loss - hp.ent_coef * ent + hp.vf_coef * v_loss
+            anchor_coef = float(getattr(hp, "anchor_kl_coef", 0.0) or 0.0)
+            if anchor_policy is not None and anchor_coef > 0.0:
+                mean_cur, log_std_cur, _ = policy.forward(obs[idx])
+                with torch.no_grad():
+                    mean_anc, log_std_anc, _ = anchor_policy.forward(obs[idx])
+                loss = loss + anchor_coef * _gaussian_kl(mean_anc, log_std_anc, mean_cur, log_std_cur).mean()
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()

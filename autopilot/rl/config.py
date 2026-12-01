@@ -73,6 +73,7 @@ PARAMS: List[Param] = [
     Param("vf_coef", float, 0.5, "Вес функции потерь критика", "PPO", True),
     Param("max_grad_norm", float, 0.5, "Ограничение нормы градиента", "PPO"),
     Param("target_kl", float, 0.03, "Порог KL для ранней остановки эпох (0 = выкл)", "PPO", True),
+    Param("anchor_kl_coef", float, 0.02, "Штраф KL к лучшему чекпоинту против деградации (0 = выкл)", "PPO"),
     Param("hidden", str, "256,256", "Размеры скрытых слоёв нейросети", "PPO"),
     Param("separate_vf", bool, False, "Раздельные MLP-сети для актора и критика", "PPO"),
     # Поэтапное обучение (curriculum)

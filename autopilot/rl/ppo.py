@@ -15,6 +15,7 @@ GPU-нативный цикл обучения PPO для целевого ав�
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -154,8 +155,15 @@ class Trainer:
         self.live = LiveParams({k: getattr(args, k) for k in LIVE_PARAMS},
                                {k: getattr(self.env.cfg, k) for k in REWARD_BOUNDS})
         self.need_env_reset = False
+        self.anchor_policy: Optional[ActorCriticNet] = None
+        self._collapse_streak = 0
+        self._recovery_count = 0
 
         self._resume_if_requested()
+        if self.best_score > 0.0:
+            self._refresh_anchor()
+            if not (self.ckpt_dir / "best.pt").exists():
+                self._save("best.pt", weights_only_copy=True)
 
         self.state = "running"
         self.stop_requested = False
@@ -343,6 +351,20 @@ class Trainer:
         elif cmd == "load":
             self._load_checkpoint_weights(str(c["name"]))
 
+    def _refresh_anchor(self) -> None:
+        """Обновляет замороженный якорь политики для KL-регуляризации против забывания этапов."""
+        if float(getattr(self.args, "anchor_kl_coef", 0.0) or 0.0) <= 0.0:
+            self.anchor_policy = None
+            return
+        if self.anchor_policy is None:
+            anc = copy.deepcopy(self.policy).to(self.device)
+            anc.eval()
+            for p in anc.parameters():
+                p.requires_grad_(False)
+            self.anchor_policy = anc
+        else:
+            self.anchor_policy.load_state_dict(self.policy.state_dict())
+
     def _load_checkpoint_weights(self, name: str) -> None:
         """Откат всего состояния прогона к указанному чекпоинту (кроме ГПСЧ)."""
         if not re.fullmatch(r"[A-Za-z0-9_.\-]+\.pt", name) or ".." in name:
@@ -352,6 +374,8 @@ class Trainer:
             raise FileNotFoundError(path)
         ck = torch.load(path, map_location=self.device, weights_only=False)
         self._restore(ck, restore_rng=False)
+        self._refresh_anchor()
+        self._collapse_streak = 0
         self._event(f"ROLLBACK to {name}: step {self.global_step:,}, stage {self.stage} (full state restored)")
 
     def _set_stage(self, stage: int, why: str) -> None:
@@ -391,7 +415,31 @@ class Trainer:
         print(f"[eval] step {self.global_step:,} score {score:.3f} | {line}", flush=True)
         if score > self.best_score:
             self.best_score = score
+            self._collapse_streak = 0
             self._save("best.pt", weights_only_copy=True)
+            self._refresh_anchor()
+        elif self.best_score >= 0.50 and score < self.best_score - 0.12:
+            self._collapse_streak += 1
+            if self._collapse_streak >= 4 and (self.ckpt_dir / "best.pt").exists():
+                prev_lr = float(self.live.params.get("lr", self.args.lr))
+                self._load_checkpoint_weights("best.pt")
+                self._recovery_count += 1
+                ckpt_lr = float(self.live.params.get("lr", self.args.lr))
+                new_lr = max(5e-6, min(prev_lr, ckpt_lr) * 0.7)
+                rec = self.live.propose("param", "lr", new_lr, source="ui", update=self.update,
+                                        reason="auto-recovery after 4 collapsed evals")
+                if rec["accepted"]:
+                    self._mirror_live()
+                cur_anchor = float(getattr(self.args, "anchor_kl_coef", 0.0) or 0.0)
+                if cur_anchor > 0.0:
+                    self.args.anchor_kl_coef = min(0.5, cur_anchor * 1.5)
+                self._event(
+                    f"AUTO-RECOVERY #{self._recovery_count} from eval {score:.3f} -> "
+                    f"restored best.pt ({self.best_score:.3f}), lr={self.args.lr:g}, "
+                    f"anchor_kl={float(getattr(self.args, 'anchor_kl_coef', 0.0) or 0.0):g}"
+                )
+        else:
+            self._collapse_streak = 0
 
         a = self.args
         if (a.auto_curriculum and self.stage < NUM_STAGES
@@ -579,7 +627,7 @@ class Trainer:
                     self.policy, self.optimizer,
                     {"obs": obs_buf.reshape(-1, self.env.obs_dim), "raw_action": raw_buf.reshape(-1, self.env.act_dim),
                      "logp": logp_buf.reshape(-1), "adv": adv_buf.reshape(-1), "ret": returns_buf.reshape(-1),
-                     "value": val_buf.reshape(-1)}, a)
+                     "value": val_buf.reshape(-1)}, a, anchor_policy=self.anchor_policy)
 
                 dt = time.time() - t0
                 self.sps = batch / max(dt, 1e-9)
