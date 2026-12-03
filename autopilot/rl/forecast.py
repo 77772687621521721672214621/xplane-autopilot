@@ -30,9 +30,24 @@ _TERM_TO_WEIGHT = {
     "roll_rate": "w_roll_rate",
     "smooth": "w_smooth",
     "vz_pen": "w_vz",
+    "bank": "w_phi",
+    "pitch": "w_theta",
+    "rates": "w_rates",
     "precision": "w_precision",
     "thrust_excess": "w_thrust_excess",
     "hdg_overshoot": "w_hdg_overshoot",
+}
+
+_HEAVY_PENALTY_LABELS = {
+    "sideslip": "скольжение β",
+    "rudder": "штраф руля",
+    "cross": "кросс-контроль",
+    "roll_rate": "угловая скорость крена",
+    "smooth": "сглаживание управления",
+    "vz_pen": "вертикальная скорость vz",
+    "bank": "штраф крена",
+    "rates": "демпфирование угловых скоростей",
+    "precision": "точность у цели",
 }
 
 
@@ -202,7 +217,7 @@ def forecast_rewards(
 
     if over_penalized:
         surv = current.get("survival_bonus", 0.3)
-        if surv < 0.8:
+        if surv < 1.5:
             add("survival_bonus", max(surv * 1.35, 0.35),
                 f"net_reward={net_step:.2f}/шаг"
                 + (f", ep_len={ep_len_mean:.0f}" if ep_len_mean is not None else "")
@@ -210,24 +225,24 @@ def forecast_rewards(
                 + ": поднять бонус выживания против раннего обрыва эпизода",
                 max_up=1.5)
 
-        # Ослабляем те тяжёлые штрафы, которые уже близки к потолку или чья физика уже в норме
+        # Ослабляем самые тяжёлые штрафы, которые давят net_step_reward вниз
         heavy_candidates: List[Tuple[float, str, str]] = []
-        for term_k, w_k, _hi_th, lo_th, label in _PATHOLOGY_SPECS:
-            if term_k not in means or w_k not in current:
+        for term_k, label in _HEAVY_PENALTY_LABELS.items():
+            w_k = _TERM_TO_WEIGHT.get(term_k)
+            if not w_k or term_k not in means or w_k not in current:
                 continue
             cur_w = current[w_k]
-            _, hi_b = REWARD_BOUNDS[w_k]
-            raw_v = raw_terms.get(term_k, 0.0)
-            if means[term_k] < -0.25 and (cur_w >= 0.7 * hi_b or raw_v <= lo_th * 2.5):
-                heavy_candidates.append((means[term_k], w_k, f"{label} уже под контролем, но вес {cur_w:.2f} даёт {means[term_k]:.2f}/шаг — ослабить"))
-        for _, w_k, reason in sorted(heavy_candidates)[:3]:
-            add(w_k, current[w_k] * 0.78, reason, min_down=0.72)
+            lo_b, _ = REWARD_BOUNDS[w_k]
+            if means[term_k] < -0.35 and cur_w > max(lo_b + 0.1, 0.25):
+                heavy_candidates.append((means[term_k], w_k, f"{label} даёт {means[term_k]:.2f}/шаг при весе {cur_w:.2f} — разгрузить"))
+        for _, w_k, reason in sorted(heavy_candidates)[:4]:
+            add(w_k, current[w_k] * 0.8, reason, min_down=0.72)
 
-        # Если track доминирует в отрицательном бюджете, аккуратно разгружаем пропорционально
-        if means.get("track", 0.0) < -2.5:
+        # Если track заметно давит в отрицательном бюджете, аккуратно разгружаем пропорционально
+        if means.get("track", 0.0) < -1.5:
             for w_k in ("w_alt", "w_spd", "w_hdg"):
                 cur_w = current.get(w_k, 0.0)
-                if cur_w > 0.6:
+                if cur_w > 0.45:
                     add(w_k, cur_w * 0.82,
                         f"track={means['track']:.2f}/шаг перегружает суммарный штраф — мягко снизить",
                         min_down=0.75)

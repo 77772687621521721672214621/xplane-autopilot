@@ -733,7 +733,9 @@ async function suggestRewards() {
     const fc = r.forecast || {};
     const head = fc.summary ? `[${fc.confidence || "?"}] ${fc.summary}\n` : "";
     if (!box._suggestions.length) {
-      box.textContent = head + "Прогноз: сейчас веса сбалансированы, правок не требуется.";
+      box.textContent = head + ((fc.over_penalized || fc.regression_detected)
+        ? "Прогноз: правки весов исчерпаны или не требуются (проверьте lr / best.pt)."
+        : "Прогноз: сейчас веса сбалансированы, правок не требуется.");
       return;
     }
     box.textContent = head + box._suggestions.map(s => `${s.name}: ${s.current} → ${s.suggested}\n   ${s.reason}`).join("\n");
