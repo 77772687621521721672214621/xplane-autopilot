@@ -35,7 +35,9 @@ from ..sim.goal_env import GOAL_OBS_DIM, NUM_STAGES, OBS_SPEC_VERSION, REWARD_VE
 from ..sim.ils_env import ILS_NUM_STAGES, ILS_OBS_DIM, ILS_OBS_SPEC_VERSION, ILSEnvConfig, ILSFlightEnv
 from ..sim.takeoff_env import (TAKEOFF_NUM_STAGES, TakeoffEnvConfig, TakeoffFlightEnv,
                                evaluate_takeoff)
-from .config import KL_LR_MAX, KL_LR_MIN, LIVE_PARAMS, REWARD_BOUNDS, adapt_lr_factor, apply_preset, auto_batch_config
+from .config import (ADVANCE_CEIL_FRAC, KL_LR_MAX, KL_LR_MIN, LIVE_PARAMS, REWARD_BOUNDS,
+                     STAGE_CEILING, adapt_lr_factor, advance_threshold, apply_preset,
+                     auto_batch_config)
 from .evaluate import evaluate_stages
 from .live import LiveParams
 from .policy import ActorCriticNet
@@ -45,6 +47,11 @@ from .state import ACTION_DIST, CKPT_VERSION, CheckpointError, TrainState, check
 # Сколько раз за этап разрешено авто-восстановление из best.pt. Дальше откаты бессмысленны:
 # прогон должен продолжать обучение (best.pt остаётся на диске как эталон качества).
 MAX_RECOVERIES_PER_STAGE = 3
+# Порог «деградации» и «застоя» для авто-восстановления. Прежний порог 0.12 по среднему score
+# не срабатывал при падении s5 с 0.29 до 0.07 (среднее падало всего на 0.044), и прогон
+# тихо жёг 8 млрд шагов. Теперь: падение на 0.05 ИЛИ отсутствие нового best 100 эвалов.
+COLLAPSE_DROP = 0.05
+STALE_EVALS = 100
 
 
 def check_cuda_arch(device: torch.device) -> None:
@@ -167,7 +174,8 @@ class Trainer:
             )
             self.eval_env = GoalFlightEnv(
                 GoalEnvConfig(num_envs=args.eval_envs, device=str(self.device), noise_scale=args.noise_scale,
-                              gamma=float(args.gamma)),
+                              gamma=float(args.gamma),
+                              eval_action_delay=int(getattr(args, "eval_delay", 0) or 0)),
                 seed=args.seed + 1,
             )
         self.env.defer_episode_info = bool(on_gpu and self.task != "takeoff")
@@ -178,6 +186,7 @@ class Trainer:
         self.need_env_reset = False
         self.anchor_policy: Optional[ActorCriticNet] = None
         self._collapse_streak = 0
+        self._evals_since_best = 0
         self._recovery_count = 0
         self._recovery_disabled = False
         self._need_baseline_eval = False
@@ -269,8 +278,22 @@ class Trainer:
         """Восстанавливает согласованное состояние обучения целиком; несовместимый чекпоинт отвергается заранее."""
         check_meta(ck, self.obs_dim, self.obs_spec_version)
         ts = TrainState.from_dict(ck["train_state"])
-        self.policy.load_state_dict(ck["model"])
-        self.optimizer.load_state_dict(ck["optimizer"])
+        model = ck["model"]
+        # Архитектуру берём из policy_config, а НЕ из наличия ключей `critic_backbone.*`:
+        # у shared-trunk модели `self.critic_backbone = self.backbone`, поэтому state_dict()
+        # содержит 4 алиаса `critic_backbone.*` на те же тензоры. Проверка по ключам не отличает
+        # shared от separate_vf, из-за чего миграция не срабатывала и optimizer.load_state_dict
+        # падал на размере группы (в чекпойнте 9 параметров, в separate_vf их 13).
+        ck_sep_vf = bool(ck.get("policy_config", {}).get("separate_vf", False))
+        self_sep_vf = bool(getattr(self.policy, "separate_vf", False))
+        self.policy.load_state_dict(model)
+        if ck_sep_vf == self_sep_vf:
+            self.optimizer.load_state_dict(ck["optimizer"])
+        else:
+            # Смена архитектуры: моменты Adam относятся к другому набору тензоров и не
+            # переносятся. Веса, счётчики шагов и нормировка наград при этом сохраняются.
+            print(f"[resume] architecture changed (separate_vf {ck_sep_vf} -> {self_sep_vf}): "
+                  f"optimizer state reset, weights/counters kept", flush=True)
         self.global_step, self.update, self.stage = ts.global_step, ts.update, ts.stage
         # Fine-tuning с явным --start-stage (например, stage_4_done -> stage_5_xplane)
         # должен стартовать с указанного этапа, а не молча откатываться к этапу чекпоинта.
@@ -471,6 +494,7 @@ class Trainer:
         self._recovery_count = 0
         self._recovery_disabled = False
         self._collapse_streak = 0
+        self._evals_since_best = 0
         # best.pt прошлого этапа несравним с оценкой нового набора этапов: убираем его из
         # авто-восстановления, но оставляем на диске как эталон завершённого этапа.
         prev_best = self.ckpt_dir / "best.pt"
@@ -500,6 +524,18 @@ class Trainer:
             self._write_status("running")
 
     # Оценка и автопереход по этапам
+    def _advance_threshold(self, stage: int) -> float:
+        """Порог автоперехода: `advance_success`, но не выше измеренного потолка этапа.
+
+        Абсолютный порог 0.5 на этапах 6-7 физически недостижим: замер
+        (`scripts/diag_stage_gap.py`) дал потолок s6 = 0.31 при прежних рычагах, и
+        curriculum простоял на нём 520M шагов без тренда, потому что условие перехода
+        не могло выполниться ни при какой политике. Поэтому порог ограничивается
+        `ADVANCE_CEIL_FRAC * STAGE_CEILING[stage-1]`.
+        """
+        base = float(getattr(self.args, "advance_success", 0.5) or 0.5)
+        return advance_threshold(int(stage), base, self.task)
+
     def _evaluate(self) -> None:
         stages = list(range(1, self.stage + 1))
         t_eval0 = time.time()
@@ -520,46 +556,62 @@ class Trainer:
         if score > self.best_score:
             self.best_score = score
             self._collapse_streak = 0
+            self._evals_since_best = 0
             self._recovery_count = 0
             self._recovery_disabled = False
             self._save("best.pt", weights_only_copy=True)
             self._refresh_anchor()
-        elif self.best_score >= 0.50 and score < self.best_score - 0.12:
-            self._collapse_streak += 1
-            if self._collapse_streak >= 4 and (self.ckpt_dir / "best.pt").exists():
+        else:
+            self._evals_since_best += 1
+            collapsed = self.best_score >= 0.50 and score < self.best_score - COLLAPSE_DROP
+            self._collapse_streak = (self._collapse_streak + 1) if collapsed else 0
+            stale = self._evals_since_best >= STALE_EVALS
+            if (self._collapse_streak >= 4 or stale) and (self.ckpt_dir / "best.pt").exists():
                 if self._recovery_disabled or self._recovery_count >= MAX_RECOVERIES_PER_STAGE:
                     if not self._recovery_disabled:
                         self._recovery_disabled = True
                         self._event(f"auto-recovery exhausted for stage {self.stage} "
                                     f"(after {self._recovery_count} rollbacks): training continues as is")
                     self._collapse_streak = 0
+                    self._evals_since_best = 0
                 else:
+                    why = (f"{self._evals_since_best} evals without a new best" if stale
+                           else f"{self._collapse_streak} collapsed evals")
                     prev_lr = float(self.live.params.get("lr", self.args.lr))
                     self._load_checkpoint_weights("best.pt", keep_progress=True)
                     self._recovery_count += 1
+                    self._collapse_streak = 0
+                    self._evals_since_best = 0
                     new_lr = max(1e-6, prev_lr * 0.7)
                     rec = self.live.propose("param", "lr", new_lr, source="ui", update=self.update,
-                                            reason="auto-recovery after 4 collapsed evals")
+                                            reason=f"auto-recovery after {why}")
                     if rec["accepted"]:
                         self._mirror_live()
                     cur_anchor = float(getattr(self.args, "anchor_kl_coef", 0.0) or 0.0)
                     if cur_anchor > 0.0:
                         self.args.anchor_kl_coef = min(0.5, cur_anchor * 1.5)
                     self._event(
-                        f"AUTO-RECOVERY #{self._recovery_count} from eval {score:.3f} -> "
+                        f"AUTO-RECOVERY #{self._recovery_count} ({why}) from eval {score:.3f} -> "
                         f"restored best.pt ({self.best_score:.3f}), lr={self.args.lr:g}, "
                         f"anchor_kl={float(getattr(self.args, 'anchor_kl_coef', 0.0) or 0.0):g}, "
                         f"step kept at {self.global_step:,}"
                     )
-        else:
-            self._collapse_streak = 0
 
         a = self.args
+        advance_at = self._advance_threshold(self.stage)
         if (a.auto_curriculum and self.stage < self.num_stages
                 and self.global_step - self.stage_start_step >= a.min_stage_steps
-                and res[self.stage]["success"] >= a.advance_success):
+                and res[self.stage]["success"] >= advance_at):
             self._save(f"stage_{self.stage}_done.pt")
-            self._set_stage(self.stage + 1, f"success {res[self.stage]['success']:.2f}")
+            self._set_stage(self.stage + 1,
+                            f"success {res[self.stage]['success']:.3f} (порог {advance_at:.3f})")
+        elif a.auto_curriculum and self.stage < self.num_stages and \
+                res[self.stage]["success"] >= advance_at - 0.05:
+            # Логируем только «почти перешли», иначе событие повторялось бы каждый eval.
+            ceil = STAGE_CEILING[min(self.stage, len(STAGE_CEILING)) - 1]
+            self._event(f"stage {self.stage}: success {res[self.stage]['success']:.3f} близок к "
+                        f"порогу {advance_at:.3f} (потолок {ceil:.2f} x {ADVANCE_CEIL_FRAC:.2f}), "
+                        f"не хватает {advance_at - res[self.stage]['success']:.3f}")
 
     # Основной цикл обучения
     def run(self) -> None:

@@ -165,8 +165,12 @@ class WebControlPanelTests(unittest.TestCase):
     def test_clean_tabs_and_checkpoint_listing(self):
         code, _, html = _req(self.base + "/")
         self.assertEqual(code, 200)
-        for label in ("Обучение", "Полёт / X-Plane Bridge", "Тесты и Бенчмарк", "Модели и загрузка", "Логи и Система"):
+        # Пульт обучения больше не содержит вкладок полёта/X-Plane и бенчмарка: они
+        # переехали в отдельный локальный пульт инференса (`autopilot infer --port 1489`).
+        for label in ("Обучение", "Модели и загрузка", "Логи и Система"):
             self.assertIn(label, html)
+        for gone in ("Полёт / X-Plane Bridge", "Тесты и Бенчмарк"):
+            self.assertNotIn(gone, html)
         _, _, raw = _req(self.base + "/api/checkpoints")
         labels = [c["label"] for c in json.loads(raw)["checkpoints"]]
         self.assertEqual(labels[0], "demo_run/latest.pt")

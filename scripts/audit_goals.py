@@ -37,14 +37,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from autopilot.rl.evaluate import GOAL_SUITES                                  # noqa: E402
 from autopilot.sim.dynamics import (DEG, G, RHO0, BatchedFlightDynamics,       # noqa: E402
                                     DynamicsConfig)
-from autopilot.sim.goal_env import STAGE_TABLE                                # noqa: E402
+from autopilot.sim.goal_env import (STAGE_TABLE, GoalEnvConfig, GoalFlightEnv)  # noqa: E402
 
 #: Крен, который считаем верхней границей для оценки времени разворота.
 TURN_BANK_DEG: float = 45.0
-#: Осторожная оценка вертикальной скорости снижения на малом газе, м/с.
-DESCENT_RATE_MAX: float = 6.0
 #: Скорости (IAS, м/с), по которым строим кривую избыточной мощности.
 IAS_GRID: Tuple[float, ...] = (30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0)
+#: Запас по бюджету, при котором сценарий считается комфортным (не «на пределе»).
+SAFE_MARGIN: float = 0.90
 
 
 def _nominal_dyn(alt: float) -> BatchedFlightDynamics:
@@ -79,15 +79,32 @@ def episode_seconds(max_episode_steps: int, decimation: int, dt: float) -> float
     return max_episode_steps * decimation * dt
 
 
-def _verdict(needed_kj: float, avail_kj: float, t_move: float, t_turn: float,
-             t_ep: float) -> Tuple[bool, str]:
-    """Итог по сценарию: хватает ли энергии и времени (запас 15% на стабилизацию)."""
-    reasons = []
-    if needed_kj > avail_kj:
-        reasons.append(f"энергия {100 * needed_kj / avail_kj:.0f}% бюджета")
-    if t_move + t_turn > 0.85 * t_ep:
-        reasons.append(f"время {t_move + t_turn:.0f} с из {t_ep:.0f} с")
-    return (not reasons), "; ".join(reasons)
+def _budget_env() -> GoalFlightEnv:
+    """Среда на CPU — источник истины о бюджете манёвра (`_goal_budget`).
+
+    Аудит вызывает ровно тот код, которым тренировка клипует цели, поэтому таблица не может
+    «разойтись» с реальностью (раньше здесь была независимая формула — и она врала).
+    """
+    return GoalFlightEnv(GoalEnvConfig(num_envs=2, device="cpu"), seed=0)
+
+
+def maneuver_budget(env: GoalFlightEnv, dh: float, dv: float, dpsi_deg: float,
+                    alt: float, ias0: float) -> Dict[str, float]:
+    """(t_need, t_avail, e_need, e_avail) в СИ для одного манёвра."""
+    one = lambda x: torch.tensor([float(x)], dtype=torch.float32)  # noqa: E731
+    mass = env.dyn.ac.mass * env.dyn.prm["mass"][:1]
+    t_need, t_avail, e_need, e_avail = env._goal_budget(
+        one(dh), one(dv), one(dpsi_deg) * DEG, one(alt), one(ias0), mass)
+    return {"t_need": float(t_need[0]), "t_avail": float(t_avail),
+            "e_need": float(e_need[0]), "e_avail": float(e_avail[0])}
+
+
+def verdict(b: Dict[str, float]) -> Tuple[str, float]:
+    """('ok'|'tight'|'FAIL', худшая доля бюджета)."""
+    worst = max(b["t_need"] / max(b["t_avail"], 1e-9),
+                max(b["e_need"], 0.0) / max(b["e_avail"], 1e-9))
+    mark = "ok   " if worst <= SAFE_MARGIN else ("tight" if worst <= 1.0 else "FAIL ")
+    return mark, worst
 
 
 def audit(alt: float = 1000.0, ias0: float = 55.0, max_episode_steps: int = 960,
@@ -97,6 +114,8 @@ def audit(alt: float = 1000.0, ias0: float = 55.0, max_episode_steps: int = 960,
     t_ep = episode_seconds(max_episode_steps, decimation, dt)
     curve = excess_power_curve(alt)
     ac = _nominal_dyn(alt).ac
+    # Среда — источник истины о бюджете манёвра (тот же код, что клипует цели в тренировке).
+    env = _budget_env()
     best_ias, best_ps, best_roc = max(curve, key=lambda row: row[1])
     ps_at_start = min(curve, key=lambda row: abs(row[0] - ias0))[1]
     # Оптимистичный потолок: вся избыточная мощность уходит в набор на наивыгоднейшей
@@ -127,38 +146,41 @@ def audit(alt: float = 1000.0, ias0: float = 55.0, max_episode_steps: int = 960,
 
     summary: Dict[str, object] = {"t_episode_s": t_ep, "avail_kj": avail_kj,
                                  "max_climb_m": max_dh, "best_roc_ms": best_roc,
-                                 "best_ias": best_ias, "stages": {}, "impossible_share": {}}
-    chosen = stages or tuple(range(1, len(GOAL_SUITES) + 1))
-    sigma = float(_nominal_dyn(alt).sigma_from_alt(torch.tensor([alt]))[0])
-    print("eval-наборы GOAL_SUITES:")
+                                 "best_ias": best_ias, "stages": {}, "sampler": {}}
+    chosen = stages or tuple(sorted(GOAL_SUITES))
+    print("eval-наборы GOAL_SUITES (сценарные цели НЕ клиппятся в среде — они обязаны "
+          "проходить бюджет сами):")
     for stage in chosen:
         rows = []
-        for dh_m, dv_ms, dpsi_deg in GOAL_SUITES[stage]:
-            v1 = ias0 / math.sqrt(sigma)
-            v2 = v1 + dv_ms / math.sqrt(sigma)
-            need_kj = (ac.mass * G * dh_m + 0.5 * ac.mass * (v2 * v2 - v1 * v1)) / 1000.0
-            t_move = (dh_m / max(0.5, best_roc)) if dh_m > 0 else (abs(dh_m) / DESCENT_RATE_MAX)
-            t_turn = abs(dpsi_deg) / turn_rate_dps
-            ok, why = _verdict(max(0.0, need_kj), avail_kj, t_move, t_turn, t_ep)
-            rows.append({"goal": (dh_m, dv_ms, dpsi_deg), "need_kj": need_kj,
-                         "t_move_s": t_move, "t_turn_s": t_turn, "ok": ok, "why": why})
-            mark = "ok  " if ok else "FAIL"
-            print(f"  s{stage} dH={dh_m:+6.0f} м dV={dv_ms:+5.0f} м/с dpsi={dpsi_deg:+6.0f} град | "
-                  f"энергия {need_kj:7.0f} кДж, набор {t_move:4.0f} с, разворот {t_turn:4.0f} с | "
-                  f"{mark} {why}")
+        for goal in GOAL_SUITES[stage]:
+            b = maneuver_budget(env, goal[0], goal[1], goal[2], alt, ias0)
+            mark, worst = verdict(b)
+            rows.append({"goal": goal, "worst": worst, "mark": mark, **b})
+            print(f"  s{stage} dH={goal[0]:+6.0f} м dV={goal[1]:+5.1f} м/с dpsi={goal[2]:+6.0f} град | "
+                  f"время {b['t_need']:5.1f}/{b['t_avail']:.1f} с "
+                  f"({100 * b['t_need'] / b['t_avail']:3.0f}%) "
+                  f"энергия {b['e_need'] / 1000:7.0f}/{b['e_avail'] / 1000:6.0f} кДж "
+                  f"({100 * b['e_need'] / b['e_avail']:4.0f}%) | {mark}")
         summary["stages"][stage] = rows
     print()
 
-    print("сэмплер тренировочных целей STAGE_TABLE (magnitude = (0.2 + 0.8u) * max):")
-    print("  (только по высоте: доля с одновременным разгоном выше — энергия общая)")
-    for stage, (alt_max, _spd, _hdg, _p_chg, _p_inact) in enumerate(STAGE_TABLE, start=1):
+    print("сэмплер тренировочных целей STAGE_TABLE (magnitude = (0.2 + 0.8u) * max, затем клип):")
+    print("  показан ЭФФЕКТИВНЫЙ манёвр после клипа — если этапы не отличаются, "
+          "curriculum бессмыслен")
+    for stage, (alt_max, spd_max, hdg_max, _p_chg, _p_inact) in enumerate(STAGE_TABLE, start=1):
         if chosen and stage not in chosen:
             continue
-        lo, hi = 0.2 * alt_max, alt_max
-        impossible = 0.0 if hi <= max_dh else min(1.0, (hi - max(max_dh, lo)) / max(1e-6, hi - lo))
-        print(f"  s{stage}: |dH| = {lo:5.0f}..{hi:5.0f} м -> невыполнимо {100 * impossible:3.0f}% "
-              f"сэмплов (потолок {max_dh:.0f} м)")
-        summary["impossible_share"][stage] = impossible
+        eff = []
+        for frac in (0.2, 0.6, 1.0):
+            dh, dv, dpsi = frac * alt_max, frac * spd_max, frac * hdg_max
+            b = maneuver_budget(env, dh, dv, dpsi, alt, ias0)
+            scale = min(1.0, b["t_avail"] / max(b["t_need"], 1e-9),
+                        b["e_avail"] / max(b["e_need"], 1.0))
+            eff.append((frac, dh * scale, dv * scale, dpsi * scale))
+        summary["sampler"][stage] = eff
+        txt = "; ".join(f"{100 * f:3.0f}% -> ({dh:4.0f} м, {dv:3.1f} м/с, {dpsi:3.0f} град)"
+                        for f, dh, dv, dpsi in eff)
+        print(f"  s{stage}: {txt}")
     return summary
 
 

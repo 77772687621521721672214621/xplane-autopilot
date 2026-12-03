@@ -8,6 +8,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <title>AUTOPILOT C172 — Control Deck</title>
 <style>
 :root{
+  /* Полёт/X-Plane и бенчмарк вынесены в отдельный локальный пульт инференса
+     (`autopilot infer --port 1489`): в пульте обучения их вкладок больше нет. */
   --bg:#0b0f16; --panel:#121824; --panel2:#182030; --border:#273246;
   --text:#e6edf7; --muted:#8b9bb4; --acc:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444;
   --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
@@ -37,6 +39,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .tabs{display:flex;gap:4px;padding:8px 16px 0;background:var(--panel);border-bottom:1px solid var(--border);overflow-x:auto}
 .tab{padding:8px 14px;border-radius:8px 8px 0 0;border:1px solid transparent;border-bottom:none;background:transparent;color:var(--muted);font-weight:600}
 .tab.active{background:var(--bg);color:var(--acc);border-color:var(--border)}
+#tab-flight,#tab-eval{display:none}
 .main{padding:14px 16px;display:none}
 .main.active{display:block}
 .grid{display:grid;gap:12px}
@@ -79,8 +82,6 @@ label{color:var(--muted);font-size:12px}
 
 <nav class="tabs" id="tabBar">
   <button class="tab active" data-tab="train">Обучение</button>
-  <button class="tab" data-tab="flight">Полёт / X-Plane Bridge</button>
-  <button class="tab" data-tab="eval">Тесты и Бенчмарк</button>
   <button class="tab" data-tab="models">Модели и загрузка</button>
   <button class="tab" data-tab="logs">Логи и Система</button>
 </nav>
@@ -219,6 +220,8 @@ label{color:var(--muted);font-size:12px}
         <svg id="trChartHdg" class="chart small"></svg>
         <svg id="trChartEnt" class="chart small"></svg>
         <svg id="trChartKl" class="chart small"></svg>
+        <svg id="trChartMs" class="chart small"></svg>
+        <svg id="trChartEval" class="chart small"></svg>
       </div>
     </div>
 
@@ -369,19 +372,28 @@ document.querySelectorAll("#tabBar .tab").forEach(b => b.addEventListener("click
 
 const COLORS = { h: "#38bdf8", roll: "#f59e0b", alt: "#22c55e", reward: "#a78bfa" };
 
+function fmtAxis(v, span) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+  const a = Math.max(Math.abs(span || 0), Math.abs(Number(v)) * 1e-6);
+  const d = a < 0.05 ? 4 : a < 0.5 ? 3 : a < 5 ? 2 : a < 50 ? 1 : 0;
+  return Number(v).toFixed(d);
+}
+
 function drawSeries(svg, series, title) {
   if (!svg) return;
-  const W = 600, H = 200, padL = 46, padR = 12, padT = 24, padB = 18;
+  const multiRow = series.length > 3;
+  const W = 600, H = 200, padL = 58, padR = 12, padT = multiRow ? 40 : 26, padB = 18;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.innerHTML = "";
+  const parseNum = v => (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))) ? Number(v) : null;
   const all = [];
-  series.forEach(s => (s.values || []).forEach(v => { if (Number.isFinite(Number(v))) all.push(Number(v)); }));
+  series.forEach(s => (s.values || []).forEach(v => { const n = parseNum(v); if (n !== null) all.push(n); }));
   if (all.length < 2) {
     svg.innerHTML = `<text x="12" y="28" fill="#8b9bb4" font-size="13">${title || ""}: нет данных</text>`;
     return;
   }
   let lo = Math.min(...all), hi = Math.max(...all);
-  if (hi - lo < 1e-9) { hi += 1; lo -= 1; }
+  if (hi - lo < 1e-9) { const pad = Math.max(1e-4, Math.abs(hi) * 0.1 || 1); hi += pad; lo -= pad; }
   const span = hi - lo;
   const ns = "http://www.w3.org/2000/svg";
   const add = (tag, attrs, text) => {
@@ -395,19 +407,25 @@ function drawSeries(svg, series, title) {
   for (let i = 0; i <= 3; i++) {
     const y = padT + (H - padT - padB) * i / 3;
     add("line", {x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#1e293b", "stroke-width": 1});
-    add("text", {x: 4, y: y + 4, fill: "#64748b", "font-size": 10}, fmt(hi - span * i / 3, 0));
+    add("text", {x: 4, y: y + 4, fill: "#64748b", "font-size": 10}, fmtAxis(hi - span * i / 3, span));
   }
+  const perRow = multiRow ? 4 : 3;
+  const colW = (W - padL - padR) / perRow;
   series.forEach((s, si) => {
-    const vals = (s.values || []).map(v => Number.isFinite(Number(v)) ? Number(v) : null);
+    const vals = (s.values || []).map(parseNum);
     let d = "";
+    let lastVal = null;
     vals.forEach((v, i) => {
       if (v === null) return;
+      lastVal = v;
       const x = padL + (W - padL - padR) * i / Math.max(1, vals.length - 1);
       const y = padT + (H - padT - padB) * (1 - (v - lo) / span);
       d += (d ? " L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
     });
-    if (d) add("path", {d, fill: "none", stroke: s.color || COLORS.h, "stroke-width": 2});
-    add("text", {x: padL + 4 + si * 120, y: 14, fill: s.color || COLORS.h, "font-size": 11}, s.label || "");
+    if (d) add("path", {d, fill: "none", stroke: s.color || COLORS.h, "stroke-width": s.width || 2});
+    const lbl = (s.label || "") + (lastVal !== null ? ": " + fmtAxis(lastVal, span) : "");
+    const col = si % perRow, row = Math.floor(si / perRow);
+    add("text", {x: padL + 4 + col * colW, y: 14 + row * 14, fill: s.color || COLORS.h, "font-size": 10.5}, lbl);
   });
   add("text", {x: padL + 4, y: H - 3, fill: "#64748b", "font-size": 10}, title || "");
 }
@@ -484,7 +502,7 @@ function applyUiMode() {
   document.querySelectorAll("#tabBar .tab").forEach(b => {
     if (b.dataset.tab === "train" || b.dataset.tab === "eval") b.style.display = train ? "" : "none";
   });
-  if (!train && activeTab !== "flight" && activeTab !== "logs" && activeTab !== "models") activate("flight");
+  if (!train && activeTab !== "logs" && activeTab !== "models") activate("logs");
 }
 
 function bindRanges() {
@@ -677,6 +695,25 @@ async function refreshTrain() {
     drawSeries($("trChartHdg"), [{values: rows.map(r => r.hdg_err_deg), color: "#facc15", label: "|ΔHDG|, °"}], "Ошибка курса");
     drawSeries($("trChartEnt"), [{values: rows.map(r => r.entropy), color: "#4ade80", label: "entropy"}], "Энтропия политики");
     drawSeries($("trChartKl"), [{values: rows.map(r => r.approx_kl), color: "#fb923c", label: "approx_kl"}], "KL шага PPO");
+    drawSeries($("trChartMs"), [
+      {values: rows.map(r => r.rollout_ms), color: "#38bdf8", label: "rollout_ms"},
+      {values: rows.map(r => r.update_ms), color: "#f43f5e", label: "update_ms"},
+    ], "Тайминги апдейта (мс)");
+    const evalRows = (st.evals || []).slice(-100);
+    const stageKeys = [];
+    evalRows.forEach(e => Object.keys(e.results || {}).forEach(k => { if (!stageKeys.includes(k)) stageKeys.push(k); }));
+    stageKeys.sort((a, b) => Number(a) - Number(b));
+    const stColors = ["#38bdf8", "#a78bfa", "#facc15", "#fb923c", "#f43f5e", "#2dd4bf", "#e879f9"];
+    const evalSeries = [{values: evalRows.map(e => e.score), color: "#22c55e", label: "score", width: 2.5}];
+    stageKeys.forEach((k, idx) => {
+      evalSeries.push({
+        values: evalRows.map(e => (e.results && e.results[k]) ? e.results[k].success : null),
+        color: stColors[idx % stColors.length],
+        label: "s" + k,
+        width: 1.5,
+      });
+    });
+    drawSeries($("trChartEval"), evalSeries, "Eval: общий score и по этапам");
     if (status.reward_weights) renderRewardList(status.reward_weights);
     const lastEval = (st.evals || []).slice(-1)[0];
     if (lastEval) $("rwScore").textContent = "eval score " + fmt(lastEval.score, 3);

@@ -1,4 +1,5 @@
 """Тесты физики и целевой среды полёта (выполняются при наличии PyTorch)."""
+import math
 import unittest
 
 from tests._torch import HAVE_ARRAY, torch
@@ -101,14 +102,207 @@ class EnvTests(unittest.TestCase):
         self.assertAlmostEqual(c.w_hold, 0.6)
         self.assertAlmostEqual(c.w_thrust_hold, 0.55)
         self.assertEqual((c.action_delay_steps, c.action_delay_min), (3, 1))
-        self.assertAlmostEqual(c.survival_bonus, 0.25)
+        self.assertAlmostEqual(c.survival_bonus, 2.2)
         self.assertAlmostEqual(c.terminal_penalty, 80.0)
-        self.assertAlmostEqual(c.w_success_bonus, 120.0)
+        self.assertAlmostEqual(c.w_success_bonus, 300.0)
+        # REWARD_VERSION 8: плотный prox вместо глобальной tanh-сатурации штрафов.
+        self.assertAlmostEqual(c.w_prox, 1.0)
+        self.assertAlmostEqual(c.w_progress, 3.0)
+        self.assertAlmostEqual(c.neg_cap, 2.0)
+        self.assertAlmostEqual(c.neg_scale, 0.3)
+        self.assertAlmostEqual(c.past_stage_reward, 1.0)
         # Координация разворота: кросс-контроль и скольжение наказаны сильнее (REWARD_VERSION 7).
         self.assertAlmostEqual(c.w_rud, 2.0)
         self.assertAlmostEqual(c.w_cross, 2.5)
         self.assertAlmostEqual(c.w_beta, 10.0)
         self.assertAlmostEqual(c.gamma, 0.998)
+
+    def test_surviving_beats_crashing_and_prox_is_dense(self):
+        """Награда за шаг обязана быть положительной, иначе агенту выгодно разбиться.
+
+        На прогонах stage4_to_5* шаг стоил -1.2..-3.2 при аварии -80: самоубийство было
+        выгоднее жизни, и ep_length падал 600 -> 280 шагов. Инвариант: survival_bonus > neg_cap.
+        """
+        c = GoalEnvConfig()
+        self.assertGreater(c.survival_bonus, c.neg_cap)
+        # prox положителен при ЛЮБОЙ ошибке и максимален у цели: до него вне допуска
+        # (20 м / 3 м/с / 8 град) в награде не было ни одного положительного члена.
+        env = self.make(reset_mode="trimmed"); env.reset(seed=0)
+        self._goals(env, dalt=0.0)
+        near = float(self._terms(env)["prox"])
+        far = float(self._terms(env, h=_np(env.h_t) + 200.0, ias=_np(env.v_t) + 15.0)["prox"])
+        self.assertAlmostEqual(near, c.w_prox, places=4)
+        self.assertGreater(far, 0.0)
+        self.assertGreater(near, far)
+        # Пол neg_cap: даже в срыве (крен 60 град, beta 20 град, p 1.5 рад/с, ошибки 300 м/20 м/с)
+        # шаг не улетает в -10..-12, но градиент штрафов ниже потолка остаётся 1:1.
+        tel = {k: (v.clone() if hasattr(v, "clone") else v) for k, v in env.dyn.telemetry().items()}
+        tel["phi"] = torch.full_like(tel["phi"], 60 * DEG)
+        tel["beta"] = torch.full_like(tel["beta"], 0.35)
+        tel["p"] = torch.full_like(tel["p"], 1.5)
+        env.h_t[...] = tel["h"] + 300.0
+        env.v_t[...] = tel["ias"] - 20.0
+        env.psi_t[...] = wrap_pi(tel["psi"] + math.pi * 0.8)
+        big = env._compute_reward(tel, torch.ones(8, 4))
+        floor = c.survival_bonus - c.neg_cap
+        self.assertGreaterEqual(float(big.min()), floor - 1e-4)
+
+    def test_goal_budget_rejects_physically_impossible_maneuvers(self):
+        """Энерго-временной бюджет: невозможный манёвр урезается, выполнимый — нет."""
+        env = self.make(reset_mode="trimmed")
+        one = lambda x: torch.tensor([float(x)], dtype=torch.float32)  # noqa: E731
+        mass = env.dyn.ac.mass * env.dyn.prm["mass"][:1]
+        h0, v0 = one(1000.0), one(55.0)
+
+        def clip(dh, dv, dpsi_deg):
+            out = env._clip_goal_energy(one(dh), one(dv), one(dpsi_deg) * DEG, h0, v0, mass)
+            return [float(x[0]) for x in out]
+
+        # «+60 м и +5 м/с одновременно при 55 м/с» требует ~52 с из 32.6 доступных
+        dh, dv, dhdg = clip(60.0, 5.0, 90.0)
+        self.assertLess(dh, 55.0)
+        self.assertLess(dv, 4.5)
+        self.assertLess(abs(dhdg), 90.0 * DEG)
+        # «спуск + торможение + разворот» по силам — не трогаем
+        dh2, dv2, dhdg2 = clip(-80.0, -6.0, -120.0)
+        self.assertAlmostEqual(dh2, -80.0, places=4)
+        self.assertAlmostEqual(dv2, -6.0, places=4)
+        self.assertAlmostEqual(dhdg2 / DEG, -120.0, places=4)
+        # после клипа бюджет обязан сходиться по обоим ограничениям
+        for d, s, g in (clip(60.0, 5.0, 90.0), clip(-40.0, 2.0, 140.0), clip(45.0, 0.0, 90.0)):
+            t_need, t_avail, e_need, e_avail = env._goal_budget(
+                one(d), one(s), one(g), h0, v0, mass)
+            self.assertLessEqual(float(t_need[0]), float(t_avail) + 1e-3)
+            self.assertLessEqual(float(e_need[0]), float(e_avail) + 1e-3)
+
+    def test_eval_suites_are_physically_feasible(self):
+        """Ни один eval-сценарий не должен выходить за бюджет выполнимости.
+
+        Иначе `success` упирается в физику, а не в политику. Замер до правки: s5
+        (+60/+5/+90) требовал 159% времени и 185% энергии, из-за чего s5 не мог превысить
+        ~0.37 ни при какой политике, а `--advance-success` был недостижим арифметически.
+        """
+        from autopilot.rl.evaluate import GOAL_SUITES
+        env = self.make(reset_mode="trimmed")
+        one = lambda x: torch.tensor([float(x)], dtype=torch.float32)  # noqa: E731
+        mass = env.dyn.ac.mass * env.dyn.prm["mass"][:1]
+        for stage, goals in GOAL_SUITES.items():
+            for dh, dv, dpsi in goals:
+                t_need, t_avail, e_need, e_avail = env._goal_budget(
+                    one(dh), one(dv), one(dpsi) * DEG, one(1000.0), one(55.0), mass)
+                self.assertLessEqual(float(t_need[0]) / float(t_avail), 1.0,
+                                     f"s{stage} {dh:+}/{dv:+}/{dpsi:+}: не хватает времени")
+                self.assertLessEqual(max(float(e_need[0]), 0.0) / float(e_avail), 1.0,
+                                     f"s{stage} {dh:+}/{dv:+}/{dpsi:+}: не хватает энергии")
+
+    def test_stage_difficulty_makes_late_stages_stricter(self):
+        """Этапы 6-7 должны быть строже (точность + возмущения), а не клоном stage 5."""
+        from autopilot.sim.goal_env import NUM_STAGES
+        c = GoalEnvConfig()
+        for tab, name in ((c.stage_tol_mult, "tol"), (c.stage_dr_mult, "dr"),
+                          (c.stage_noise_mult, "noise")):
+            self.assertEqual(len(tab), NUM_STAGES, name)
+        self.assertLess(c.stage_tol_mult[5], c.stage_tol_mult[4])       # s6 точнее s5
+        self.assertLess(c.stage_tol_mult[6], c.stage_tol_mult[5])       # s7 точнее s6
+        self.assertGreater(c.stage_dr_mult[6], c.stage_dr_mult[4])
+        self.assertGreater(c.stage_noise_mult[6], c.stage_noise_mult[4])
+
+        # Одна и та же ошибка (85% допуска s5) проходит на s5 и на s6, но НЕ на s7:
+        # шаг лестницы s5 -> s6 намеренно щадящий (0.90).
+        env = self.make(reset_mode="trimmed")
+        n = env.num_envs
+        env.m_alt.fill_(1.0); env.m_spd.fill_(1.0); env.m_hdg.fill_(1.0)
+        err = torch.full((n,), 0.85 * c.tol_alt)
+        zero = torch.zeros(n)
+        env._tol_scale.fill_(c.stage_tol_mult[4])
+        self.assertTrue(bool(env._within_tol(err, zero, zero).all()))
+        env._tol_scale.fill_(c.stage_tol_mult[5])
+        self.assertTrue(bool(env._within_tol(err, zero, zero).all()))
+        env._tol_scale.fill_(c.stage_tol_mult[6])
+        self.assertFalse(bool(env._within_tol(err, zero, zero).any()))
+
+        # Сценарный сброс (как в eval) обязан применить этап к допускам/шуму/DR.
+        env._reset_idx(torch.arange(n), fixed=(0.0, 0.0, 0.0, (True, True, True)),
+                       perturbed=False, stage=7)
+        self.assertTrue(bool((env.stage_id == 7).all()))
+        self.assertTrue(bool(torch.allclose(env._tol_scale, torch.full((n,), c.stage_tol_mult[6]))))
+        self.assertTrue(bool(torch.allclose(env._noise_mult, torch.full((n,), c.stage_noise_mult[6]))))
+        env._reset_idx(torch.arange(n), fixed=(0.0, 0.0, 0.0, (True, True, True)),
+                       perturbed=False, stage=5)
+        self.assertTrue(bool(torch.allclose(env._tol_scale, torch.full((n,), c.stage_tol_mult[4]))))
+
+    def test_eval_action_delay_is_applied_on_scenario_resets(self):
+        """`--eval-delay` обязан реально задерживать команды в eval, а не «всегда 0».
+
+        Раньше `_reset_idx` принудительно ставил задержку 0 на сценарных сбросах, поэтому
+        все замеры s1..s7 были слепы к задержке канала X-Plane (UDP 1-3 такта) и не могли
+        показать PIO, который эта задержка и порождает.
+        """
+        n = 64
+        fixed = (0.0, 0.0, 0.0, (True, True, True))
+        ids = torch.arange(n)
+
+        def act_delay(cfg) -> torch.Tensor:
+            env = GoalFlightEnv(cfg, seed=3)
+            env._reset_idx(ids, fixed=fixed, perturbed=False, stage=5)
+            return env._act_delay.clone()
+
+        zero = act_delay(GoalEnvConfig(num_envs=n, device="cpu", reset_mode="trimmed"))
+        self.assertTrue(bool((zero == 0).all()))
+        two = act_delay(GoalEnvConfig(num_envs=n, device="cpu", reset_mode="trimmed",
+                                      eval_action_delay=2))
+        self.assertTrue(bool((two == 2).all()))
+        # Глубже буфера (`action_delay_steps`) не заказать: значение обрезается.
+        deep = act_delay(GoalEnvConfig(num_envs=n, device="cpu", reset_mode="trimmed",
+                                       eval_action_delay=9))
+        self.assertTrue(bool((deep == 3).all()))
+
+    def test_advance_threshold_is_capped_by_measured_ceiling(self):
+        """Порог перехода не должен быть выше измеренного потолка этапа.
+
+        Иначе curriculum встаёт навсегда: замер дал потолок s6 = 0.31 при пороге 0.5 —
+        520M шагов без тренда. Порог = min(advance_success, 0.9 * потолок этапа).
+        """
+        from autopilot.rl.config import ADVANCE_CEIL_FRAC, STAGE_CEILING, advance_threshold
+        from autopilot.sim.goal_env import NUM_STAGES
+        self.assertEqual(len(STAGE_CEILING), NUM_STAGES)
+        self.assertLessEqual(ADVANCE_CEIL_FRAC, 1.0)
+        for stage in range(1, NUM_STAGES + 1):
+            thr = advance_threshold(stage, 0.5)
+            self.assertLessEqual(thr, STAGE_CEILING[stage - 1], f"s{stage}: порог выше потолка")
+            self.assertGreaterEqual(thr, 0.25, f"s{stage}: порог выродился")
+        # Планка 0.5 держится там, где потолок её позволяет (s6: 0.9 * 0.62 = 0.56), и
+        # срезается только на последнем этапе, где измеренный потолок ниже планки.
+        self.assertEqual(advance_threshold(6, 0.5), 0.5)
+        self.assertLess(advance_threshold(7, 0.5), 0.5)
+        # Этап 5 упирается в собственный потолок (0.52 замер) — порог тоже срезан.
+        self.assertLessEqual(advance_threshold(5, 0.5), STAGE_CEILING[4])
+        # Явно занижённый порог оператора не задирается обратно; не-goal задачи не режем.
+        self.assertEqual(advance_threshold(6, 0.2), 0.2)
+        self.assertEqual(advance_threshold(6, 0.5, task="ils"), 0.5)
+
+    def test_goal_suites_keep_big_turns_completable(self):
+        """Крупные развороты eval-наборов не должны превышать измеренный предел.
+
+        Замер: 150 град даёт остаточную ошибку курса 22 град в конце эпизода, 140 — 16,
+        то есть манёвр не успевает завершиться (при формально достаточном бюджете).
+        """
+        from autopilot.rl.evaluate import GOAL_SUITES
+        for stage in (5, 6, 7):
+            biggest = max(abs(g[2]) for g in GOAL_SUITES[stage])
+            self.assertLessEqual(biggest, 130.0, f"s{stage}: разворот {biggest:.0f} град")
+        self.assertLessEqual(max(abs(g[2]) for g in GOAL_SUITES[5]),
+                             max(abs(g[2]) for g in GOAL_SUITES[6]))
+
+    def test_speed_axis_shaping_is_tightened(self):
+        """Скорость — самая провальная ось замера, поэтому её вес и масштаб ужесточены.
+
+        Замер s6: |dV| = 3.1 м/с при коридоре 2.4 (|err|/tol 1.29) против 0.43 по высоте.
+        """
+        c = GoalEnvConfig()
+        self.assertGreaterEqual(c.w_spd, 0.8)
+        self.assertLessEqual(c.err_spd_ms, 5.0)
+        self.assertEqual((c.err_alt_m, c.err_hdg_rad), (50.0, 0.5))
 
     def test_domain_randomization_covers_xplane_and_latency(self):
         from autopilot.sim.dynamics import DynamicsConfig

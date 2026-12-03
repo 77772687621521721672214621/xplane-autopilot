@@ -320,10 +320,15 @@ class BatchedFlightDynamics:
         perturbed,
         unif_28: Optional[torch.Tensor] = None,
         turb_noise: Optional[torch.Tensor] = None,
+        dr_scale=None,
     ):
-        """Вычисляет новые рандомизированные параметры, трим и состояние полёта (единый путь для sparse/masked reset)."""
+        """Вычисляет новые рандомизированные параметры, трим и состояние полёта (единый путь для sparse/masked reset).
+
+        `dr_scale` может быть скаляром или тензором [n] — среда задаёт масштаб рандомизации
+        по эпизодам (этап curriculum), чтобы поздние этапы были жёстче по DR и порывам.
+        """
         c, dev = self.cfg, self.device
-        dr = self.dr_scale
+        dr = self.dr_scale if dr_scale is None else dr_scale
         u_idx = 0
 
         def next_u(lo: float, hi: float) -> torch.Tensor:
@@ -429,6 +434,7 @@ class BatchedFlightDynamics:
         h_center=1000.0,
         ias_center=55.0,
         perturbed=True,
+        dr_scale=None,
     ) -> None:
         """
         Переинициализация выбранных сред.
@@ -444,7 +450,7 @@ class BatchedFlightDynamics:
         if n == 0:
             return
         prm_new, tau_new, wm_new, wt_new, gs_new, s_new, act_new = self._compute_reset_state(
-            n, h_center, ias_center, perturbed
+            n, h_center, ias_center, perturbed, dr_scale=dr_scale
         )
         for k, v in prm_new.items():
             self.prm[k][env_ids] = v
@@ -465,10 +471,15 @@ class BatchedFlightDynamics:
         perturbed,
         unif_28: torch.Tensor,
         turb_noise: torch.Tensor,
+        dr_scale=None,
     ) -> None:
-        """Безветвящийся in-place сброс по маске `mask` [N] (совместим с CUDAGraph)."""
+        """Безветвящийся in-place сброс по маске `mask` [N] (совместим с CUDAGraph).
+
+        `dr_scale` — скаляр или тензор [N]: масштаб рандомизации/порывов на этот сброс.
+        """
         prm_new, tau_new, wm_new, wt_new, gs_new, s_new, act_new = self._compute_reset_state(
-            self.num_envs, h_center, ias_center, perturbed, unif_28=unif_28, turb_noise=turb_noise
+            self.num_envs, h_center, ias_center, perturbed, unif_28=unif_28,
+            turb_noise=turb_noise, dr_scale=dr_scale
         )
         m1 = mask.unsqueeze(-1)
         for k, v in prm_new.items():

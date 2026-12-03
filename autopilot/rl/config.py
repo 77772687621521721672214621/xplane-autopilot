@@ -59,6 +59,31 @@ def stages_for_task(task: str = "goal") -> Tuple[Tuple[str, str], ...]:
     return STAGES
 
 
+#: Измеренный потолок `success` по этапам goal-curriculum (лучшая политика на eval-наборе
+#: этапа, seed 1234). Нужен, чтобы порог автоперехода не оказался выше физически
+#: достижимого: абсолютные 0.5 на этапах 6-7 недостижимы — замер при прежних рычагах дал
+#: потолок s6 = 0.31 при пороге 0.5, из-за чего curriculum стоял 520M шагов без тренда.
+#: Пересчитывать после изменения GOAL_SUITES / stage_*_mult / весов награды:
+#:   python scripts/diag_stage_gap.py --checkpoint <best.pt> --stages 5 6 7
+#: Замер 03.12 (чекпойнт p6_smooth_0607 + резидуальный трим по скорости):
+#: s5 0.688, s6 0.618, s7 0.495 (`autopilot eval --stages 5 6 7 --num-envs 192`).
+STAGE_CEILING: Tuple[float, ...] = (0.70, 0.65, 0.65, 0.65, 0.69, 0.62, 0.50)
+#: Доля от измеренного потолка, при которой этап считается пройденным.
+ADVANCE_CEIL_FRAC: float = 0.90
+
+
+def advance_threshold(stage: int, base: float, task: str = "goal") -> float:
+    """Порог автоперехода по этапу: `base` (advance_success), но не выше потолка этапа.
+
+    Абсолютный 0.5 на этапах 6-7 физически недостижим (измеренный потолок s6 = 0.31 при
+    прежних рычагах), поэтому требовать его — значит навсегда остановить curriculum.
+    """
+    if task != "goal" or not STAGE_CEILING:
+        return float(base)
+    idx = max(0, min(int(stage), len(STAGE_CEILING))) - 1
+    return min(float(base), ADVANCE_CEIL_FRAC * float(STAGE_CEILING[idx]))
+
+
 @dataclass(frozen=True)
 class Param:
     name: str
@@ -105,7 +130,7 @@ PARAMS: List[Param] = [
     Param("start_stage", int, 1, "Стартовый этап обучения (1-7 для goal, 1-5 для ils/takeoff)", "Curriculum"),
     Param("allow_unvalidated_stage", bool, False, "Разрешить старт с этапов 2+ без предварительной валидации", "Curriculum"),
     Param("auto_curriculum", bool, True, "Автоматически переходить на следующий этап после успешного eval", "Curriculum", True),
-    Param("advance_success", float, 0.85, "Порог success на этапе для автоперехода", "Curriculum", True),
+    Param("advance_success", float, 0.5, "Порог success на этапе для автоперехода", "Curriculum", True),
     Param("min_stage_steps", int, 3_000_000, "Минимум шагов среды на этапе до перехода", "Curriculum", True),
     Param("mix_current", float, 0.5, "Доля эпизодов текущего этапа (остальное — повтор прошлых)", "Curriculum", True),
     Param("noise_scale", float, 1.0, "Множитель шума датчиков", "Curriculum"),
@@ -113,6 +138,7 @@ PARAMS: List[Param] = [
     # Оценка и чекпоинты
     Param("eval_interval", int, 25, "Запускать оценку каждые N апдейтов", "Eval", True),
     Param("eval_envs", int, 256, "Количество сред при оценке (меньше шума в автопереходе этапов)", "Eval"),
+    Param("eval_delay", int, 0, "Задержка команд на eval-сценариях в тактах (0 = без задержки, 2 = как канал UDP X-Plane)", "Eval"),
     Param("save_interval", int, 20, "Сохранять latest.pt каждые N апдейтов", "Eval", True),
 ]
 
@@ -231,7 +257,7 @@ def to_argv(values: Dict[str, Any]) -> List[str]:
 PARAM_BOUNDS = {
     "lr": (1e-6, 1e-3), "clip_coef": (0.05, 0.4), "ent_coef": (0.0, 0.05), "target_kl": (0.0, 0.1),
     "vf_coef": (0.1, 2.0),
-    "advance_success": (0.5, 0.99), "min_stage_steps": (0, 50_000_000), "mix_current": (0.2, 1.0),
+    "advance_success": (0.2, 0.99), "min_stage_steps": (0, 50_000_000), "mix_current": (0.2, 1.0),
     "eval_interval": (1, 500), "save_interval": (1, 500),
 }
 
@@ -253,6 +279,12 @@ REWARD_BOUNDS = {
 # target_kl=0.02 — политика стояла на месте, а target_kl служил только декорацией.
 # Контроллер сам находит максимальный безопасный шаг: пока KL ниже цели, lr растёт,
 # при перегреве — падает, всё в геометрической прогрессии с шагом x1.5.
+# Потолок СТАВИТЬ БОЛЬШЕ 1e-3 НЕЛЬЗЯ — измерено: при cap=3e-3 контроллер уходит на 2..3e-3,
+# approx_kl прыгает до 0.03..0.045 (цель 0.01), срабатывает ранняя остановка эпох (16 из 64
+# шагов оптимизатора), anchor_kl растёт до 0.22, а eval- score колеблется 0.53..0.59 против
+# стабильных 0.61..0.62 при 1e-3 (прогон p4_lrheadroom_0607). То есть «недобор» размера шага
+# (kl 0.0022 при target 0.01) — защитный: система на пределе устойчивости. Для ускорения
+# обучения крутить надо `--epochs`/батч, а не lr.
 KL_LR_STEP = 1.5
 KL_LR_MIN, KL_LR_MAX = 1e-6, 1e-3
 

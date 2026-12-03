@@ -39,7 +39,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 import numpy as np
 import torch
 
-from .dynamics import (A_AIL, A_RUD, G, I_PHI, I_PSI, I_THETA, I_U, I_V, I_W,
+from .dynamics import (A_AIL, A_RUD, A_THR, G, I_PHI, I_PSI, I_THETA, I_U, I_V, I_W,
                        BatchedFlightDynamics, AircraftParams, DynamicsConfig, DEG)
 from .flight_env import _VectorEnvBase, spaces, batch_space
 
@@ -54,7 +54,19 @@ NUM_STAGES: int = 7
 # версией не восстанавливает свои веса награды (иначе новый баланс молча откатывается).
 # 7: успех = удержание допуска (`success_hold_steps`), а не попадание в единственный шаг;
 #    усилены наказания за скольжение и кросс-контроль (w_beta / w_rud / w_cross).
-REWARD_VERSION: int = 7
+# 8: убрана глобальная tanh-сатурация суммы штрафов (она глушила градиент всех shaping-членов
+#    до 0.3% номинала), добавлен плотный положительный член `prox` (близость к цели),
+#    прогресс ограничен, терминальный штраф согласован с полом пошаговой награды
+#    (жить всегда выгоднее, чем разбиться), «лёгкие» эпизоды микса платят меньше.
+# 9: награда за шаг положительна по построению (survival_bonus > neg_cap), prox формы Коши
+#    (тяжёлый хвост — тянет и с 60-70 м), штрафы масштабируются `neg_scale`, чтобы их сумма
+#    не упиралась в пол и градиент координации (руль/скольжение/кросс-контроль) не умирал.
+# 10: приоритет оси скорости (w_spd 0.5 -> 0.8) и её масштаб ошибки в `_bounded_errors`
+#    сужен 10 -> 5 м/с (сделаны полями `err_alt_m/err_spd_ms/err_hdg_rad`): замер
+#    `scripts/diag_stage_gap.py` показал, что скорость — единственная ось, которая
+#    систематически живёт вне коридора (|dV| 3.1 м/с при допуске 2.4 против 0.43 допуска
+#    по высоте), а градиент `track` в рабочей зоне был почти нулевым.
+REWARD_VERSION: int = 10
 SENSOR_KEYS = ("h", "ias", "vz", "phi", "theta", "p", "q", "r", "beta", "psi")
 
 # Размеры блоков предвыделенных случайных чисел для CUDAGraph (см. _g_unif).
@@ -63,19 +75,23 @@ DYN_UNIF_ROWS: int = 30
 
 # Колонки: alt_delta_max [м], spd_delta_max [м/с], hdg_delta_max [град],
 #          p_change (вероятность сдвига цели), p_inactive (вероятность отключения оси)
-# Потолки этапов 5-7 ограничены энергетикой C172: за 38.4 с (960 шагов) при IAS >= 45 м/с
-# избыточная мощность даёт не более ~170 м набора. Прежние 200/200/260 м делали
-# невыполнимыми 19..43% сэмплов только по высоте (а с одновременным разгоном — больше),
-# поэтому curriculum не мог дойти до --advance-success. Проверка: `python scripts/audit_goals.py`.
-# Дополнительно каждая сэмплированная цель проходит через `_clip_goal_energy`.
+# Потолки этапов 5-7 ограничены ЭНЕРГЕТИКОЙ и ВРЕМЕНЕМ C172, а не «на глаз»: за 38.4 с при
+# IAS >= 45 м/с набор идёт 2.3..4.4 м/с, разворот на 45 град — 10 град/с, поэтому
+# «+60 м и +5 м/с одновременно» требуют ~52 с из 32.6 доступных (замер: python scripts/audit_goals.py).
+# Прежние максимумы (120/130/150 м + 8..10 м/с) означали, что клип срезал БОЛЬШИНСТВО сэмплов
+# до одинакового потолка, то есть этапы 5/6/7 фактически не отличались, а s5 упирался в `|ΔV|`
+# 5..7 м/с при допуске 3 (наблюдалось на всех прогонах: success застревал на 0.37).
+# Каждая сэмплированная цель дополнительно проходит через `_clip_goal_energy`, поэтому
+# невыполнимых эпизодов в сэмплере нет; здесь максимумы держим около реального потолка,
+# чтобы не копить вероятность на срезе.
 STAGE_TABLE = (
     (0.0, 0.0, 0.0, 0.0, 0.0),        # 1 стабилизация горизонтального полёта
     (80.0, 0.0, 0.0, 0.9, 0.0),       # 2 управление высотой (набор/снижение)
     (0.0, 8.0, 0.0, 0.9, 0.0),        # 3 управление скоростью
     (0.0, 0.0, 180.0, 0.9, 0.0),      # 4 управление курсом (развороты до ±180°)
-    (120.0, 8.0, 150.0, 0.6, 0.15),   # 5 комбинированные манёвры (ALT 600..2500, IAS 45..65)
-    (130.0, 9.0, 160.0, 0.7, 0.15),   # 6 X-Plane transfer: чуть шире s5, больше доля прошлых этапов
-    (150.0, 10.0, 180.0, 0.7, 0.20),  # 7 полный конверт: шире s5, но без разрушения скилла s5
+    (45.0, 2.5, 90.0, 0.6, 0.15),     # 5 комбинированные манёвры (ALT 600..2500, IAS 45..65)
+    (50.0, 3.0, 120.0, 0.7, 0.18),    # 6 X-Plane transfer: чуть шире s5, больше доля прошлых этапов
+    (55.0, 3.5, 130.0, 0.7, 0.20),    # 7 полный конверт: шире s5, но без разрушения скилла s5
 )
 
 
@@ -140,7 +156,7 @@ class GoalEnvConfig:
     # 20% эпизодов стартуют из сложного пространственного положения:
     # крен ±60°, тангаж ±25° (только stage >= 3 и только при perturbed reset).
     hard_spawn_fraction: float = 0.20
-    hard_spawn_bank_deg: float = 60.0
+    hard_spawn_bank_deg: float = 48.0
     hard_spawn_pitch_deg: float = 25.0
 
     # Шум датчиков, смещение нуля (bias) на эпизод и задержка команд для Sim-to-Real к X-Plane
@@ -152,6 +168,22 @@ class GoalEnvConfig:
     # на одну фиксированную фазу управляющего сигнала.
     action_delay_steps: int = 3
     action_delay_min: int = 1
+    # Задержка команд на СЦЕНАРНЫХ (eval) сбросах. Раньше eval всегда шёл с нулевой
+    # задержкой (`_reset_idx` обнулял `_act_delay`), поэтому все числа s1..s7 были
+    # систематически оптимистичны к X-Plane и слепы ровно к тому PIO, который порождает
+    # задержка UDP. 0 = прежнее поведение (сравнимость с прошлыми замерами), 1..N —
+    # честный замер в условиях канала X-Plane.
+    eval_action_delay: int = 0
+    # --- Резидуальный трим по скорости (часть автопилота, а не сети) ---
+    # У политики нет интегратора ошибки IAS в наблюдениях, а канал газа медленный
+    # (tau_throttle 0.5 с), поэтому она оставляет систематический запас по скорости:
+    # |dV| = 2.5 м/с при коридоре 2.4-3.0 (замер `scripts/probe_speed_loop.py`).
+    # Одна пропорциональная добавка к газу снимает это: замер на 40 средах/сценарий —
+    # s5 0.63->0.76, s6 0.58->0.74, s7 0.44->0.60, |dV| 2.5->1.9 м/с.
+    # Трим применяется в `step()` ДО буфера задержки, то есть физически это часть
+    # автопилота; мост в X-Plane обязан применять ту же поправку.
+    spd_trim_kp: float = 0.15            # на 1 м/с ошибки IAS; 0 = выключить
+    beta_trim_k: float = 0.0             # демпфер скольжения по рулю направления
 
     # Допуски успеха на конце эпизода (Stage 1: 20 м / 3 м/с / 8 град)
     tol_alt: float = 20.0
@@ -162,12 +194,40 @@ class GoalEnvConfig:
     # 32 шага = 1.28 с — отсекает «пролёт через допуск» и поощряет стабилизацию,
     # но не требует идеального висения 2.5 с в турбулентности.
     success_hold_steps: int = 32
-    # Потолок энергии на один сэмплированный манёвр, кДж. Избыточная мощность C172 за
-    # 38.4 с при IAS >= 45 м/с даёт ~1829 кДж (`python scripts/audit_goals.py`), из них
-    # на сам манёвр оставляем 1150 кДж (63%) — остальное уходит на разворот, стабилизацию
-    # и ошибку управления. Цели выше потолка пропорционально уменьшаются в
-    # `_clip_goal_energy`, поэтому «невыполнимых» эпизодов в сэмплере больше нет.
+    # Потолок энергии на один сэмплированный манёвр, кДж (0 = отключить бюджет вообще).
+    # Само значение — грубый предохранитель; реальную выполнимость считает `_clip_goal_energy`
+    # по мощности и по времени (см. `goal_time_budget` и `ps_a*`).
     goal_energy_cap_kj: float = 1150.0
+    # --- Бюджет выполнимости манёвра (см. `_clip_goal_energy`) ---
+    # Доля эпизода, отведённая на сам манёвр; остальное — на стабилизацию в допуске
+    # (нужно 32 шага удержания = 1.28 с плюс переходный процесс).
+    goal_time_budget: float = 0.85
+    goal_descent_rate: float = 6.0       # м/с, консервативная скорость управляемого снижения
+    goal_turn_bank_deg: float = 45.0     # крен, с которым считается время разворота
+    goal_turn_energy_kj: float = 100.0   # добавка индуктивного сопротивления на 90 град разворота
+    # Избыточная мощность C172 на полном газу, кВт: квадратичная аппроксимация замера
+    # `scripts/audit_goals.py` на 1000 м (47.6 кВт при IAS 45, 24.6 при 55, -10.3 при 65).
+    ps_a0: float = 24.6
+    ps_a1: float = -2.895                # кВт на 1 м/с
+    ps_a2: float = -0.0595               # кВт на (1 м/с)^2
+    ps_sigma_ref: float = 0.9075         # sigma(1000 м) — опорная плотность аппроксимации
+
+    # --- Сложность по этапам: чем дальше, тем жёстче точность и сильнее возмущения ---
+    # Этапы 5/6/7 физически не могут отличаться РАЗМЕРОМ манёвра (его ограничивает бюджет
+    # мощности и времени C172, см. `_goal_budget`), поэтому «перенос в X-Plane» задаётся
+    # допусками успеха и уровнем возмущений — ровно то, что заявлено в README.
+    # Индексируется номером этапа (1..NUM_STAGES); длина должна совпадать с NUM_STAGES.
+    # Допуски: множитель к tol_alt / tol_spd / tol_hdg (0.80 = в 1.25 раза точнее).
+    # Раньше s6 сразу шёл на 0.80/1.30/1.25 — замер (`scripts/diag_stage_gap.py`) показал,
+    # что такой пакет стоит -0.269 success (0.578 -> 0.309), то есть при пороге перехода
+    # 0.5 этап 6 становился непроходимым навсегда. Теперь шаг лестницы вдвое мягче, а
+    # бывший уровень s6 стал уровнем s7.
+    stage_tol_mult: Tuple[float, ...] = (1.0, 1.0, 1.0, 1.0, 1.0, 0.90, 0.80)
+    # Domain randomization (масса/аэродинамика/эффективность рулей/тяга/инерция приводов)
+    # и одновременно амплитуда порывов (gust_sigma умножается на тот же dr_scale).
+    stage_dr_mult: Tuple[float, ...] = (1.0, 1.0, 1.0, 1.0, 1.0, 1.15, 1.30)
+    # Шум датчиков и смещение нуля (bias) на эпизод.
+    stage_noise_mult: Tuple[float, ...] = (1.0, 1.0, 1.0, 1.0, 1.0, 1.15, 1.25)
 
     # Терминальные ограничения
     crash_altitude: float = 50.0
@@ -185,8 +245,19 @@ class GoalEnvConfig:
     # Баланс заточен под Sim-to-Real к X-Plane: курс и точность важнее «просто лететь»,
     # душится раскачка по крену/скольжению/резкие рули, успех доминирует над выживанием.
     w_alt: float = 1.0
-    w_spd: float = 0.5
+    # Скорость — самая слабая ось в замере (`scripts/diag_stage_gap.py` на s6): средняя
+    # |dV| = 3.1 м/с при коридоре 2.4 (|err|/tol 1.29), тогда как высота живёт на 0.43
+    # допуска, а на s3 (чистая скорость без манёвра) тот же контур держит 0.61 допуска.
+    # То есть ломается не контур, а приоритет: вес 0.5 (вдвое ниже высоты) не мотивировал
+    # дотягивать скорость в комбинированном манёвре. Поднят до 0.8.
+    w_spd: float = 0.8
     w_hdg: float = 2.5                 # курс — главный навык, который нельзя забывать
+    # Масштабы ошибок в `_bounded_errors` (pseudo-Huber) — от них зависят и штраф `track`,
+    # и потенциал `progress`. По скорости 10 м/с было слишком мягко: при коридоре
+    # 2.4-3.0 м/с градиент в рабочей зоне почти нулевой (ошибка 0.3 == аргумент 0.03).
+    err_alt_m: float = 50.0
+    err_spd_ms: float = 5.0
+    err_hdg_rad: float = 0.5
     # Координированный разворот: не даём политике подменять крен рулём и
     # компенсировать его противоположным элероном (rudder-heavy cross-control).
     # Замер stage_7_xplane: |руль| 0.43..0.57 > |элерон| 0.31..0.36, кросс-контроль в
@@ -197,7 +268,23 @@ class GoalEnvConfig:
     w_hdg_overshoot: float = 0.5       # штраф за перескок цели по курсу
     w_precision: float = 1.6           # жёсткое удержание рулей/крена/скольжения у цели
     w_thrust_excess: float = 0.25      # не «тапка в пол», когда скорость уже выше цели
-    w_progress: float = 8.0
+    # Прогресс — потенциальный shaping r += w * (Φ(s) - γΦ(s')), поэтому оптимальную политику
+    # он не меняет, но при весе 8.0 он в одиночку перебивал все штрафы за координацию и толкал
+    # «довернуть любой ценой» (в замере: |rud| 0.74, β 14 град, PITO-раскачка). Снижен до 3.0.
+    w_progress: float = 3.0
+    # Плотный положительный сигнал «близость к цели»: > 0 при ЛЮБОЙ ошибке, максимум 1.0 при
+    # точном попадании. Без него за пределами допуска (20 м / 3 м/с / 8 град) в награде не было
+    # ни одного положительного члена, и агент в 40 м / 8 м/с / 40 град от цели получал только
+    # штрафы — учиться «подходить к цели» было не на чем.
+    w_prox: float = 1.0
+    prox_alt_m: float = 60.0            # масштаб ошибки высоты для prox
+    prox_spd_ms: float = 8.0            # масштаб ошибки скорости для prox
+    prox_hdg_deg: float = 20.0          # масштаб ошибки курса для prox
+    # Доля награды за удержание на эпизодах прошлых этапов (replay в миксе).
+    # ИЗМЕРЕНО: снижение до 0.5 бьёт ровно по навыку «сидеть в допуске», который и меряют
+    # s1..s4 — за 180 апдейтов они просели (s1 0.67->0.50, s2 0.61->0.49), а s5 не вырос.
+    # Поэтому 1.0: лёгкие эпизоды разбавляются через `mix_current`, а не через награду.
+    past_stage_reward: float = 1.0
     w_goal_bonus: float = 1.2
     w_phi: float = 2.5
     w_theta: float = 2.0
@@ -223,24 +310,57 @@ class GoalEnvConfig:
     w_hold: float = 0.60
     w_thrust_hold: float = 0.55
     thrust_floor: float = 0.25          # ниже этого газа при дефиците скорости — штраф
-    # Успех доминирует над «просто лететь»: выживание снижено, авария дорогая,
-    # успешный финал и удержание допуска оплачиваются заметно выше.
-    survival_bonus: float = 0.25
+    # «Премия за жизнь» и пол штрафов СВЯЗАНЫ: survival_bonus > neg_cap означает, что награда
+    # за шаг ВСЕГДА положительна (+0.2 в худшем случае). Тогда разбиться невыгодно при любом
+    # терминальном штрафе — большой штраф не нужен, и нет всплеска ценности, который
+    # перекашивал политику в «просто выжить» (замер: terminal 4500 -> s1 0.67..0.34).
+    # На прогонах stage4_to_5* шаг стоил -1.2..-3.2 при аварии -80, поэтому агент предпочитал
+    # обрывать эпизод, и ep_length падал 600 -> 280 шагов.
+    survival_bonus: float = 2.2
+    neg_cap: float = 2.0
+    # Общий масштаб штрафов. Без него типичная сумма (-3..-5) упирается в пол, и все штрафы
+    # (руль, скольжение, кросс-контроль, темпы) становятся константой: замер дал |rud| 0.74,
+    # beta 10 град при любых весах. 0.3 заводит сумму в линейную зону пола.
+    # ВНИМАНИЕ: reward_terms логируются БЕЗ масштаба (для диагностики), поэтому вклад члена
+    # в награду = logged * neg_scale.
+    neg_scale: float = 0.3
     terminal_penalty: float = 80.0
+    # Потолки отдельных штрафов (per-term clamp). До потолка градиент члена 1:1 — именно
+    # этого не хватало: глобальная 1.8*tanh(neg/3.6) при типичной сумме -12 давала 0.3% веса.
+    # Числа ≈ 1.4x типичного значения в замере stage_7_xplane.
+    cap_track: float = 5.0
+    cap_bank: float = 2.5
+    cap_pitch: float = 1.0
+    cap_rates: float = 1.6
+    cap_roll_rate: float = 1.0
+    cap_beta: float = 1.0
+    cap_smooth: float = 1.0
+    cap_speed_band: float = 0.4
+    cap_vz: float = 2.5
+    cap_thrust: float = 0.6
+    cap_rud: float = 1.5
+    cap_cross: float = 1.0
+    cap_hdg_overshoot: float = 0.5
+    cap_precision: float = 1.5
+    cap_thrust_excess: float = 0.5
     # Терминальный бонус за успех. Без него баланс был перекошен: авария стоила -20, а
     # попадание в допуски в конце эпизода — 0 сверх пошагового w_goal_bonus, т.е. рисковать
     # ради завершения манёвра агенту было невыгодно (win на эпизод дешевле, чем crash).
-    w_success_bonus: float = 120.0
+    w_success_bonus: float = 300.0
     gamma: float = 0.998                # дисконт для потенциального shaping прогресса (синхронизируется с PPO)
     log_reward_terms: bool = True
     use_cuda_graph: bool = True
 
 
 REWARD_TERM_KEYS = (
-    "survive", "track", "progress", "goal_bonus", "bank", "pitch",
+    "survive", "track", "progress", "goal_bonus", "prox", "bank", "pitch",
     "rates", "roll_rate", "sideslip", "smooth", "speed_band", "vz_pen",
     "hold", "thrust", "rudder", "cross", "hdg_overshoot", "precision",
-    "thrust_excess", "success", "terminal_penalty",
+    "thrust_excess",
+    # Диагностика (нулевой вклад в награду): без неё не видно, что политика держит руль
+    # в упоре и летит со скольжением 14 град — ни один лог этого не показывал.
+    "abs_beta", "abs_p", "cross_ctrl",
+    "success", "terminal_penalty",
 )
 
 
@@ -252,6 +372,16 @@ def _pseudo_huber(e: torch.Tensor) -> torch.Tensor:
     """~e^2 около нуля и ~2|e| на больших ошибках: ограниченный градиент и масштаб."""
     return 2.0 * (torch.sqrt(1.0 + e * e) - 1.0)
 
+
+def _cap(term: torch.Tensor, limit: float) -> torch.Tensor:
+    """Ограничивает штраф снизу `-limit`: до потолка градиент 1:1 (shaping реально работает).
+
+    За потолком член не растёт — защита от шага в -10..-12, из-за которого агент предпочитал
+    обрывать эпизод. В отличие от глобального `tanh` потолок не масштабирует остальные члены:
+    `1.8*tanh(neg/3.6)` при типичной сумме -12 давала всем штрафам 0.3% веса (|rud| 0.74,
+    beta 14 град, PIO — именно так и выглядела политика на прогонах stage4_to_5*).
+    """
+    return term.clamp_min(-float(limit))
 
 def _as_vec(value: Any, n: int, dev: torch.device, scale: float = 1.0) -> torch.Tensor:
     """Скаляр или вектор [n] -> вектор [n] (для пакетной оценки разных целей сразу)."""
@@ -342,6 +472,24 @@ class GoalFlightEnv(_VectorEnvBase):
         # Счётчик подряд идущих шагов внутри допуска: успех = удержание, а не попадание
         # в единственный шаг эпизода (см. `success_hold_steps` и `_track_hold`).
         self._ok_streak = torch.zeros(n, device=dev, dtype=torch.long)
+
+        # Сложность по этапам: таблицы индексируются номером этапа (0 — сценарный/eval-сброс
+        # без этапа, поэтому по индексу 0 всегда 1.0). Валидируем длину сразу: молчаливое
+        # расхождение с NUM_STAGES сделало бы этапы снова одинаковыми.
+        for _name, _tab in (("stage_tol_mult", cfg.stage_tol_mult),
+                            ("stage_dr_mult", cfg.stage_dr_mult),
+                            ("stage_noise_mult", cfg.stage_noise_mult)):
+            if len(_tab) != NUM_STAGES:
+                raise ValueError(f"{_name} must have NUM_STAGES={NUM_STAGES} entries, got {len(_tab)}")
+
+        def _stage_tab(values: Tuple[float, ...]) -> torch.Tensor:
+            return torch.tensor([1.0] + [float(v) for v in values], device=dev, dtype=f32)
+
+        self._tol_tab = _stage_tab(cfg.stage_tol_mult)
+        self._dr_tab = _stage_tab(cfg.stage_dr_mult)
+        self._noise_tab = _stage_tab(cfg.stage_noise_mult)
+        self._tol_scale = torch.ones(n, device=dev, dtype=f32)
+        self._noise_mult = torch.ones(n, device=dev, dtype=f32)
 
         # Закэшированные буферы на GPU, чтобы не аллоцировать их на каждом шаге
         self._track_w_vals = (self.cfg.w_alt, self.cfg.w_spd, self.cfg.w_hdg)
@@ -434,16 +582,22 @@ class GoalFlightEnv(_VectorEnvBase):
         active: Union[Tuple[bool, bool, bool], torch.Tensor] = (True, True, True),
         seed: Optional[int] = None,
         perturbed: bool = False,
+        stage: Optional[Union[int, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """Сброс всех сред с фиксированным смещением цели относительно старта (для eval).
 
         Смещения могут быть векторами [num_envs] — тогда разные среды получают разные
         цели, и вся батарея сценариев прогоняется одним векторным проходом.
+
+        `stage` — номер этапа curriculum для этих сценариев: от него зависят допуски успеха,
+        уровень шума датчиков и domain randomization (этапы 6-7 строже). Может быть скаляром
+        или вектором [num_envs].
         """
         if seed is not None:
             self.dyn.seed(seed)
         ids = torch.arange(self.num_envs, device=self.device)
-        self._reset_idx(ids, fixed=(alt_delta, spd_delta, hdg_delta_deg, active), perturbed=perturbed)
+        self._reset_idx(ids, fixed=(alt_delta, spd_delta, hdg_delta_deg, active),
+                        perturbed=perturbed, stage=stage)
         return self._compute_observation(self.dyn.telemetry())
 
     # Стандартный интерфейс VectorEnv
@@ -471,10 +625,18 @@ class GoalFlightEnv(_VectorEnvBase):
             c.hard_spawn_pitch_deg, c.noise_scale, c.bias_fraction,
             c.action_delay_steps, c.action_delay_min,
             c.tol_alt, c.tol_spd, c.tol_hdg_deg, c.success_hold_steps, c.goal_energy_cap_kj,
+            tuple(c.stage_tol_mult), tuple(c.stage_dr_mult), tuple(c.stage_noise_mult),
+            c.goal_time_budget, c.goal_descent_rate, c.goal_turn_bank_deg, c.goal_turn_energy_kj,
+            c.ps_a0, c.ps_a1, c.ps_a2, c.ps_sigma_ref,
             c.crash_altitude, c.max_roll_deg,
             c.max_pitch_deg, c.stall_airspeed, c.overspeed_airspeed, c.reset_mode,
             c.perturbed_fraction, c.stage1_trim_prob,
             c.w_alt, c.w_spd, c.w_hdg, c.w_progress, c.w_goal_bonus,
+            c.err_alt_m, c.err_spd_ms, c.err_hdg_rad,
+            c.w_prox, c.prox_alt_m, c.prox_spd_ms, c.prox_hdg_deg, c.past_stage_reward,
+            c.neg_cap, c.neg_scale, c.cap_track, c.cap_bank, c.cap_pitch, c.cap_rates, c.cap_roll_rate,
+            c.cap_beta, c.cap_smooth, c.cap_speed_band, c.cap_vz, c.cap_thrust, c.cap_rud,
+            c.cap_cross, c.cap_hdg_overshoot, c.cap_precision, c.cap_thrust_excess,
             c.w_rud, c.w_cross, c.w_hdg_overshoot, c.w_precision, c.w_thrust_excess,
             c.w_phi, c.w_theta, c.bank_free_deg, c.bank_turn_extra_deg,
             c.pitch_free_deg, c.pitch_climb_extra_deg, c.w_bank_excess, c.w_pitch_excess,
@@ -510,11 +672,7 @@ class GoalFlightEnv(_VectorEnvBase):
         alt_err = tel["h"] - self.h_t
         spd_err = tel["ias"] - self.v_t
         hdg_err = wrap_pi(self.psi_t - tel["psi"])
-        within = (
-            ((alt_err.abs() < c.tol_alt) | (self.m_alt < 0.5))
-            & ((spd_err.abs() < c.tol_spd) | (self.m_spd < 0.5))
-            & ((hdg_err.abs() < c.tol_hdg_deg * DEG) | (self.m_hdg < 0.5))
-        )
+        within = self._within_tol(alt_err, spd_err, hdg_err)
         # Успех = удержание допуска (success_hold_steps), а не попадание в него на 960-м шаге
         ok = self._track_hold(within) & truncated
         # Симметрия терминальных исходов: успех (все допуски удержаны) = +w_success_bonus,
@@ -616,6 +774,17 @@ class GoalFlightEnv(_VectorEnvBase):
     def step(self, actions):
         a = torch.as_tensor(actions, dtype=torch.float32, device=self.device).clamp(-1.0, 1.0)
         c = self.cfg
+        # Резидуальный трим по скорости: применяется ДО буфера задержки (физически это
+        # часть автопилота, а не сети). Клонируем, потому что `as_tensor` возвращает тот же
+        # тензор, а `a` уходит в историю задержки.
+        if c.spd_trim_kp or c.beta_trim_k:
+            tel = self.dyn.telemetry()
+            a = a.clone()
+            if c.spd_trim_kp:
+                d_v = (tel["ias"] - self.v_t) * self.m_spd
+                a[:, A_THR] = (a[:, A_THR] - c.spd_trim_kp * d_v).clamp(-1.0, 1.0)
+            if c.beta_trim_k:
+                a[:, A_RUD] = (a[:, A_RUD] - c.beta_trim_k * tel["beta"]).clamp(-1.0, 1.0)
         if self._delay_max > 0:
             slots = self._delay_max + 1
             self._hist_ptr = (self._hist_ptr + 1) % slots
@@ -697,11 +866,7 @@ class GoalFlightEnv(_VectorEnvBase):
         alt_err_all = tel["h"] - self.h_t
         spd_err_all = tel["ias"] - self.v_t
         hdg_err_all = wrap_pi(self.psi_t - tel["psi"])
-        ok_all = self._track_hold(
-            ((alt_err_all.abs() < c.tol_alt) | (self.m_alt < 0.5))
-            & ((spd_err_all.abs() < c.tol_spd) | (self.m_spd < 0.5))
-            & ((hdg_err_all.abs() < c.tol_hdg_deg * DEG) | (self.m_hdg < 0.5))
-        ) & truncated
+        ok_all = self._track_hold(self._within_tol(alt_err_all, spd_err_all, hdg_err_all)) & truncated
         success_bonus = c.w_success_bonus * ok_all.to(torch.float32)
         term_pen = -c.terminal_penalty * terminated.to(torch.float32)
         reward = reward + success_bonus + term_pen
@@ -756,7 +921,8 @@ class GoalFlightEnv(_VectorEnvBase):
         raw = torch.stack([tel[k] for k in SENSOR_KEYS], dim=-1)
         bias = self.bias if ids is None else self.bias[ids]
         eps = self.dyn.randn(raw.shape) if noise is None else noise
-        noisy = raw + eps * (self.noise_std * self.cfg.noise_scale) + bias
+        mult = self._noise_mult if ids is None else self._noise_mult[ids]
+        noisy = raw + eps * (self.noise_std * self.cfg.noise_scale * mult.unsqueeze(-1)) + bias
         h, ias, vz, phi, theta, p, q, r, beta, psi = noisy.unbind(-1)
         if ids is None:
             h_t, v_t, psi_t = self.h_t, self.v_t, self.psi_t
@@ -779,13 +945,30 @@ class GoalFlightEnv(_VectorEnvBase):
         else:
             h_t, v_t, psi_t = self.h_t[ids], self.v_t[ids], self.psi_t[ids]
             m_alt, m_spd, m_hdg = self.m_alt[ids], self.m_spd[ids], self.m_hdg[ids]
+        c = self.cfg
         return torch.stack(
             [
-                _pseudo_huber((h - h_t) / 50.0) * m_alt,
-                _pseudo_huber((ias - v_t) / 10.0) * m_spd,
-                _pseudo_huber(wrap_pi(psi_t - psi) / 0.5) * m_hdg,
+                _pseudo_huber((h - h_t) / c.err_alt_m) * m_alt,
+                _pseudo_huber((ias - v_t) / c.err_spd_ms) * m_spd,
+                _pseudo_huber(wrap_pi(psi_t - psi) / c.err_hdg_rad) * m_hdg,
             ],
             dim=-1,
+        )
+
+    def _within_tol(self, alt_err: torch.Tensor, spd_err: torch.Tensor,
+                    hdg_err: torch.Tensor) -> torch.Tensor:
+        """Bool [n]: все активные оси внутри допуска успеха.
+
+        Допуск зависит от этапа (`_tol_scale`): на этапах 6-7 он жёстче (0.8 / 0.65), поэтому
+        «тот же манёвр, но точнее» — реально новый навык, а не копия stage 5. Только тензорные
+        операции: функция вызывается внутри CUDA-графа.
+        """
+        c = self.cfg
+        tol = self._tol_scale
+        return (
+            ((alt_err.abs() < c.tol_alt * tol) | (self.m_alt < 0.5))
+            & ((spd_err.abs() < c.tol_spd * tol) | (self.m_spd < 0.5))
+            & ((hdg_err.abs() < c.tol_hdg_deg * DEG * tol) | (self.m_hdg < 0.5))
         )
 
     def _track_hold(self, within: torch.Tensor) -> torch.Tensor:
@@ -801,25 +984,64 @@ class GoalFlightEnv(_VectorEnvBase):
         self._ok_streak.add_(1).mul_(within.to(self._ok_streak.dtype)).clamp_(max=k)
         return self._ok_streak >= k
 
-    def _clip_goal_energy(self, d_alt: torch.Tensor, d_spd: torch.Tensor,
-                          h0: torch.Tensor, v0: torch.Tensor, mass: torch.Tensor):
-        """Пропорционально уменьшает (Δh, Δv), если манёвр не по силам за эпизод.
+    def _goal_budget(self, d_alt: torch.Tensor, d_spd: torch.Tensor, d_hdg: torch.Tensor,
+                     h0: torch.Tensor, v0: torch.Tensor, mass: torch.Tensor):
+        """Возвращает `(t_need, t_avail, e_need, e_avail)` для манёвра (СИ).
 
-        Избыточная мощность C172 за эпизод даёт ограниченный запас энергии (см.
-        `goal_energy_cap_kj` и `scripts/audit_goals.py`). Цель, до которой самолёт
-        физически не успевает долететь, невыполнима для любой политики: агент получает
-        штраф за трекинг, а `success` на этапе упирается в потолок и curriculum стоит.
-        Масштабируются обе дельты сразу, чтобы форма манёвра сохранилась.
+        Единая точка правды о выполнимости: её используют `_clip_goal_energy` и
+        `scripts/audit_goals.py`, поэтому аудит не может «разойтись» с тренировкой.
         """
-        cap = float(self.cfg.goal_energy_cap_kj) * 1000.0
-        if cap <= 0.0:
-            return d_alt, d_spd
+        c = self.cfg
+        t_avail = float(c.max_episode_steps) * float(self.dt) * float(c.goal_time_budget)
         sigma = self.dyn.sigma_from_alt(h0).clamp_min(1e-3)
-        v_tas = v0 / sigma.sqrt()
-        v_new = (v0 + d_spd) / sigma.sqrt()
-        need = mass * G * d_alt + 0.5 * mass * (v_new * v_new - v_tas * v_tas)
-        scale = torch.minimum(torch.ones_like(need), cap / need.clamp_min(1.0))
-        return d_alt * scale, d_spd * scale
+        sqrt_s = sigma.sqrt()
+        v_tas = v0 / sqrt_s
+        v_tas_new = (v0 + d_spd) / sqrt_s
+        # Избыточная мощность на текущей и на целевой скорости; для энергобюджета берём среднее
+        # (мощность падает по мере разгона), для скороподъёмности — текущую скорость.
+        ps = (c.ps_a0 + c.ps_a1 * (v0 - 55.0) + c.ps_a2 * (v0 - 55.0) ** 2) * 1000.0 * (sigma / c.ps_sigma_ref)
+        v_ref = (v0 + d_spd).clamp(30.0, 65.0)
+        ps_t = (c.ps_a0 + c.ps_a1 * (v_ref - 55.0) + c.ps_a2 * (v_ref - 55.0) ** 2) * 1000.0 * (sigma / c.ps_sigma_ref)
+        ps = ps.clamp_min(0.0)                                        # Вт, на v0
+        ps_t = ps_t.clamp_min(0.0)                                    # Вт, на целевой скорости
+        ps_mean = 0.5 * (ps + ps_t)
+        roc = ps / (mass * G).clamp_min(1.0)                          # м/с
+        omega = (G * math.tan(float(c.goal_turn_bank_deg) * DEG)) / v_tas.clamp_min(1.0)  # рад/с
+        d_ke = 0.5 * mass * (v_tas_new * v_tas_new - v_tas * v_tas)   # Дж, может быть < 0
+        t_alt = torch.where(d_alt > 0.0, d_alt / roc.clamp_min(0.05),
+                            (-d_alt) / float(c.goal_descent_rate))
+        # Разгон считаем по энергии: ΔKE / Ps_mean. Через ΔV/a было бы неверно — ускорение
+        # падает по мере роста скорости, и интеграл даёт заметно меньшее время.
+        t_spd = d_ke.clamp_min(0.0) / ps_mean.clamp_min(1.0)
+        t_turn = d_hdg.abs() / omega.clamp_min(1e-3)
+        t_need = (t_alt + t_spd + t_turn).clamp_min(1e-3)
+        e_turn = float(c.goal_turn_energy_kj) * 1000.0 * (d_hdg.abs() / (0.5 * math.pi))
+        e_need = mass * G * d_alt + d_ke + e_turn
+        return t_need, t_avail, e_need, ps_mean * t_avail
+
+    def _clip_goal_energy(self, d_alt: torch.Tensor, d_spd: torch.Tensor, d_hdg: torch.Tensor,
+                          h0: torch.Tensor, v0: torch.Tensor, mass: torch.Tensor):
+        """Пропорционально уменьшает (Δh, Δv, Δψ), если манёвр не по силам за эпизод.
+
+        Два независимых ограничения, берётся более строгое:
+          * энергия:  m·g·Δh + ½m·(ΔV_tas²) + E_turn(Δψ)  ≤  Ps(V)·T_avail
+          * время:    t_climb + t_accel + t_turn          ≤  T_avail
+
+        `Ps(V)` — избыточная мощность C172 на полном газу (квадратичная аппроксимация замера
+        `scripts/audit_goals.py`, масштабируется по плотности). Раньше бюджет считался как
+        «1150 кДж» без разворота и без проверки времени, поэтому цели вида «+60 м и +5 м/с
+        за 38 с на 55…65 м/с» ставились как выполнимые, хотя ROC(60 м/с) = 0.8 м/с, то есть
+        один только набор занимает 75 с. Замер: на каждом прогоне s5 упирался в `|ΔV|`
+        5…7 м/с при допуске 3, а `--advance-success 0.8` был недостижим арифметически.
+
+        Масштабируются все три дельты сразу, чтобы форма манёвра сохранилась.
+        """
+        if float(self.cfg.goal_energy_cap_kj) <= 0.0:
+            return d_alt, d_spd, d_hdg
+        t_need, t_avail, e_need, e_avail = self._goal_budget(d_alt, d_spd, d_hdg, h0, v0, mass)
+        scale = torch.minimum(torch.ones_like(t_need),
+                              torch.minimum(t_avail / t_need, e_avail / e_need.clamp_min(1.0)))
+        return d_alt * scale, d_spd * scale, d_hdg * scale
 
     def _compute_reward(self, tel: Dict[str, torch.Tensor], action: torch.Tensor) -> torch.Tensor:
         """Вычисляет награду с учётом активных манёвров (при развороте/наборе не душим крен/тангаж до порога)."""
@@ -840,14 +1062,24 @@ class GoalFlightEnv(_VectorEnvBase):
         track = -(cur_err * self._track_w).sum(dim=-1)
         # Потенциальное shaping: r += w_progress * (Φ(s) - γΦ(s')). Без γ член не сходится
         # к ограниченному итогу на длинном эпизоде и «фармится» колебаниями ошибки.
-        progress = c.w_progress * (self.prev_err - c.gamma * cur_err).sum(dim=-1)
+        progress = (c.w_progress * (self.prev_err - c.gamma * cur_err).sum(dim=-1)).clamp(0.0, 1.0)
         self.prev_err.copy_(cur_err)
-        within = (
-            ((alt_err.abs() < c.tol_alt) | (self.m_alt < 0.5))
-            & ((spd_err.abs() < c.tol_spd) | (self.m_spd < 0.5))
-            & ((hdg_err.abs() < c.tol_hdg_deg * DEG) | (self.m_hdg < 0.5))
-        ).to(torch.float32)
-        goal_bonus = c.w_goal_bonus * within
+        within = self._within_tol(alt_err, spd_err, hdg_err).to(torch.float32)
+        # Эпизоды прошлых этапов (replay в миксе) платят за «сидение в допуске» меньше: иначе
+        # лёгкие эпизоды батча стабильно платят goal_bonus/hold и перебивают текущий этап,
+        # и политика скатывается в «лететь ровно» (наблюдалось: s1..s4 держатся, s5 падает).
+        # stage_id == 0 — сценарный/eval-сброс, он считается «текущим».
+        stage_w = torch.where((self.stage_id > 0) & (self.stage_id < self._stage_t),
+                              c.past_stage_reward, 1.0)
+        goal_bonus = c.w_goal_bonus * within * stage_w
+        # Плотная близость к цели: положительна при ЛЮБОЙ ошибке, максимум w_prox в нуле.
+        # Форма Коши 1/(1+(e/s)^2), а не гауссиана: у неё «тяжёлый хвост», поэтому градиент
+        # «подойти к цели» жив и в 60..70 м от неё (там, где политика реально летает).
+        prox = c.w_prox * (
+            self.m_alt / (1.0 + (alt_err / c.prox_alt_m) ** 2)
+            + self.m_spd / (1.0 + (spd_err / c.prox_spd_ms) ** 2)
+            + self.m_hdg / (1.0 + (hdg_err / (c.prox_hdg_deg * DEG)) ** 2)
+        ) / (self.m_alt + self.m_spd + self.m_hdg).clamp_min(1.0)
 
         # Энергичный крен разрешаем только при реально большой ошибке курса;
         # у цели (ошибка < 15°) остаётся узкий коридор и штраф за тряску.
@@ -886,7 +1118,7 @@ class GoalFlightEnv(_VectorEnvBase):
         hold = c.w_hold * 0.5 * (
             torch.exp(-(alt_err / 15.0) ** 2) * self.m_alt
             + torch.exp(-(spd_err / 2.0) ** 2) * self.m_spd
-        )
+        ) * stage_w
         # Газ без провала тяги: при дефиците скорости открытый газ поощряется,
         # прикрытый ниже thrust_floor — штрафуется. На избытке скорости член равен нулю.
         speed_deficit = ((self.v_t - tel["ias"]) / 5.0).clamp(0.0, 1.0) * self.m_spd
@@ -897,16 +1129,31 @@ class GoalFlightEnv(_VectorEnvBase):
         thrust_excess = -c.w_thrust_excess * thr01 * speed_surplus
         survive = torch.full_like(track, c.survival_bonus)
 
-        total = (survive + track + progress + goal_bonus + bank + pitch + rates + roll_rate
-                 + sideslip + smooth + speed_band + vz_pen + hold + thrust
-                 + rudder + cross + hdg_overshoot + precision + thrust_excess)
+        pos_part = survive + prox + progress + goal_bonus + hold + thrust.clamp_min(0.0)
+        # Per-term clamp + общий пол. Градиент каждого штрафа 1:1 вплоть до своего потолка
+        # (shaping снова работает), а пол `neg_cap` держит дисконтированную цену «просто жить»
+        # neg_cap/(1-gamma) заведомо ниже terminal_penalty: жить всегда выгоднее, чем разбиться.
+        neg_part = (
+            _cap(track, c.cap_track) + _cap(bank, c.cap_bank) + _cap(pitch, c.cap_pitch)
+            + _cap(rates, c.cap_rates) + _cap(roll_rate, c.cap_roll_rate)
+            + _cap(sideslip, c.cap_beta) + _cap(smooth, c.cap_smooth)
+            + _cap(speed_band, c.cap_speed_band) + _cap(vz_pen, c.cap_vz)
+            + _cap(thrust.clamp_max(0.0), c.cap_thrust)
+            + _cap(rudder, c.cap_rud) + _cap(cross, c.cap_cross)
+            + _cap(hdg_overshoot, c.cap_hdg_overshoot) + _cap(precision, c.cap_precision)
+            + _cap(thrust_excess, c.cap_thrust_excess)
+        ).clamp_min(-c.neg_cap / c.neg_scale) * c.neg_scale
+        total = pos_part + neg_part
         if c.log_reward_terms:
             self.reward_terms = {
                 "survive": survive, "track": track, "progress": progress, "goal_bonus": goal_bonus,
-                "bank": bank, "pitch": pitch, "rates": rates, "roll_rate": roll_rate,
+                "prox": prox, "bank": bank, "pitch": pitch, "rates": rates, "roll_rate": roll_rate,
                 "sideslip": sideslip, "smooth": smooth, "speed_band": speed_band, "vz_pen": vz_pen,
                 "hold": hold, "thrust": thrust, "rudder": rudder, "cross": cross,
                 "hdg_overshoot": hdg_overshoot, "precision": precision, "thrust_excess": thrust_excess,
+                # Диагностика: |beta|, |p| и величина кросс-контроля (нулевой вклад в награду).
+                "abs_beta": beta.abs(), "abs_p": p.abs(),
+                "cross_ctrl": (-action[:, A_AIL] * action[:, A_RUD]).clamp_min(0.0),
             }
         else:
             self.reward_terms = {}
@@ -1032,7 +1279,11 @@ class GoalFlightEnv(_VectorEnvBase):
             s1_pert = (env_unif_19[17] >= c.stage1_trim_prob).to(torch.float32) * 0.35
             pert = torch.where(stage == 1, s1_pert, pert_gen)
 
-        dyn.reset_masked(mask, h_center=h_start, ias_center=v_start, perturbed=pert, unif_28=dyn_unif_28, turb_noise=turb_noise)
+        # Этап задаёт и уровень возмущений: DR/порывы масштабируются `_dr_tab[stage]`
+        # (этапы 6-7 — «перенос в X-Plane»), поэтому сброс получает per-env dr_scale.
+        dr_env = self._dr_tab[stage] * float(dyn.dr_scale)
+        dyn.reset_masked(mask, h_center=h_start, ias_center=v_start, perturbed=pert,
+                         unif_28=dyn_unif_28, turb_noise=turb_noise, dr_scale=dr_env)
         hard = ((env_unif_19[19] < c.hard_spawn_fraction) & (stage >= 3) & (pert > 0)) if c.hard_spawn_fraction > 0 else mask & False
         bank_hard = (env_unif_19[20] * 2.0 - 1.0) * c.hard_spawn_bank_deg * DEG
         pitch_hard = (env_unif_19[21] * 2.0 - 1.0) * c.hard_spawn_pitch_deg * DEG
@@ -1040,9 +1291,9 @@ class GoalFlightEnv(_VectorEnvBase):
         tel = dyn.telemetry()
         h0, v0, psi0 = tel["h"], tel["ias"], tel["psi"]
 
-        # Цель не должна требовать больше энергии, чем самолёт успевает потратить за эпизод
-        d_alt, d_spd = self._clip_goal_energy(d_alt, d_spd, h0, v0,
-                                             dyn.ac.mass * dyn.prm["mass"])
+        # Цель не должна требовать больше энергии/времени, чем самолёт успевает за эпизод
+        d_alt, d_spd, d_hdg = self._clip_goal_energy(d_alt, d_spd, d_hdg, h0, v0,
+                                                     dyn.ac.mass * dyn.prm["mass"])
 
         h_t_new = torch.where(inact0, h0, (h0 + d_alt).clamp(c.alt_limits[0], c.alt_limits[1]))
         v_t_new = torch.where(inact1, v0, (v0 + d_spd).clamp(c.spd_limits[0], c.spd_limits[1]))
@@ -1055,6 +1306,9 @@ class GoalFlightEnv(_VectorEnvBase):
         self.m_spd.copy_(torch.where(mask, (~inact1).to(torch.float32), self.m_spd))
         self.m_hdg.copy_(torch.where(mask, (~inact2).to(torch.float32), self.m_hdg))
         self.stage_id.copy_(torch.where(mask, stage, self.stage_id))
+        # Допуски успеха и уровень шума датчиков зависят от этапа (этапы 6-7 — точнее и шумнее).
+        self._tol_scale.copy_(torch.where(mask, self._tol_tab[stage], self._tol_scale))
+        self._noise_mult.copy_(torch.where(mask, self._noise_tab[stage], self._noise_mult))
 
         act_new = dyn.current_action()
         mask_2d = mask.unsqueeze(-1)
@@ -1071,11 +1325,12 @@ class GoalFlightEnv(_VectorEnvBase):
         self.step_count.copy_(torch.where(mask, self._zero_long_n, self.step_count))
         self._ok_streak.mul_((~mask).to(self._ok_streak.dtype))
         self.ep_return.copy_(torch.where(mask, self._zero_float_n, self.ep_return))
-        bias_new = bias_noise * (c.bias_fraction * c.noise_scale) * self.noise_std
+        bias_new = bias_noise * (c.bias_fraction * c.noise_scale) * self.noise_std * self._noise_mult.unsqueeze(-1)
         self.bias.copy_(torch.where(mask_2d, bias_new, self.bias))
 
     @torch.no_grad()
-    def _reset_idx(self, ids: torch.Tensor, fixed=None, perturbed: Optional[bool] = None) -> None:
+    def _reset_idx(self, ids: torch.Tensor, fixed=None, perturbed: Optional[bool] = None,
+                   stage: Optional[Union[int, torch.Tensor]] = None) -> None:
         n = int(ids.numel())
         if n == 0:
             return
@@ -1100,7 +1355,11 @@ class GoalFlightEnv(_VectorEnvBase):
             d_spd = _as_vec(spd_d, n, dev)
             d_hdg = _as_vec(hdg_d, n, dev, scale=DEG)
             inactive = _inactive_matrix(active, n, dev)
-            self.stage_id[ids] = 0
+            # Номер этапа передаётся из eval: от него зависят допуски успеха, шум и DR,
+            # то есть этапы 6-7 меряются по-настоящему строже, а не тем же набором, что s5.
+            self.stage_id[ids] = 0 if stage is None else torch.as_tensor(stage, device=dev).expand(n).long()
+        self._tol_scale[ids] = self._tol_tab[self.stage_id[ids]]
+        self._noise_mult[ids] = self._noise_tab[self.stage_id[ids]]
 
         h_start = dyn.uniform((n,), c.start_alt_range[0], c.start_alt_range[1])
         v_start = dyn.uniform((n,), c.start_ias_range[0], c.start_ias_range[1])
@@ -1118,7 +1377,8 @@ class GoalFlightEnv(_VectorEnvBase):
             s1_pert = (~s1_trim).to(torch.float32) * 0.35
             pert = torch.where(is_stage1, s1_pert, pert)
 
-        dyn.reset(ids, h_center=h_start, ias_center=v_start, perturbed=pert)
+        dyn.reset(ids, h_center=h_start, ias_center=v_start, perturbed=pert,
+                  dr_scale=self._dr_tab[self.stage_id[ids]] * float(dyn.dr_scale))
         if c.hard_spawn_fraction > 0:
             hard = (dyn.uniform((n,), 0.0, 1.0) < c.hard_spawn_fraction) & (self.stage_id[ids] >= 3) & (pert > 0)
             bank_hard = dyn.uniform((n,), -1.0, 1.0) * c.hard_spawn_bank_deg * DEG
@@ -1128,10 +1388,10 @@ class GoalFlightEnv(_VectorEnvBase):
         h0, v0, psi0 = tel["h"], tel["ias"], tel["psi"]
 
         if fixed is None:
-            # Сэмплированные цели ограничиваем энергетикой; сценарные (eval) — нет:
+            # Сэмплированные цели ограничиваем бюджетом; сценарные (eval) — нет:
             # они зафиксированы в GOAL_SUITES и проверяются `scripts/audit_goals.py`.
-            d_alt, d_spd = self._clip_goal_energy(d_alt, d_spd, h0, v0,
-                                                 dyn.ac.mass * dyn.prm["mass"][ids])
+            d_alt, d_spd, d_hdg = self._clip_goal_energy(d_alt, d_spd, d_hdg, h0, v0,
+                                                         dyn.ac.mass * dyn.prm["mass"][ids])
 
         h_t = (h0 + d_alt).clamp(c.alt_limits[0], c.alt_limits[1])
         v_t = (v0 + d_spd).clamp(c.spd_limits[0], c.spd_limits[1])
@@ -1147,7 +1407,9 @@ class GoalFlightEnv(_VectorEnvBase):
         if self._delay_max > 0:
             self._act_hist[ids] = self.prev_action[ids].unsqueeze(1).expand(-1, self._delay_max + 1, -1)
             if fixed is not None and not perturbed:
-                self._act_delay[ids] = 0
+                # Сценарный (eval) сброс: по умолчанию 0 — как в прошлых замерах, но
+                # `eval_action_delay` позволяет мерить политику в условиях задержки UDP.
+                self._act_delay[ids] = min(max(0, int(c.eval_action_delay)), self._delay_max)
             else:
                 delay_lo = max(0, min(int(c.action_delay_min), self._delay_max))
                 self._act_delay[ids] = (
@@ -1158,4 +1420,5 @@ class GoalFlightEnv(_VectorEnvBase):
         self.step_count[ids] = 0
         self._ok_streak[ids] = 0
         self.ep_return[ids] = 0.0
-        self.bias[ids] = dyn.randn((n, len(NOISE_STD))) * (c.bias_fraction * c.noise_scale) * self.noise_std
+        self.bias[ids] = (dyn.randn((n, len(NOISE_STD))) * (c.bias_fraction * c.noise_scale)
+                          * self.noise_std * self._noise_mult[ids].unsqueeze(-1))

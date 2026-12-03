@@ -41,6 +41,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     elif cmd == "web":
         from .ui.web import main as web_main
         web_main(rest)
+    elif cmd == "infer":
+        from .ui.infer import main as infer_main
+        infer_main(rest)
     elif cmd == "train":
         from .rl.config import build_parser, explicit_params
         args = build_parser().parse_args(rest)

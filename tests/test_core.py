@@ -32,7 +32,9 @@ class CoreRegistryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_training(SimpleNamespace(start_stage=0, allow_unvalidated_stage=True))
         with self.assertRaises(ValueError):
-            run_training(SimpleNamespace(start_stage=6, allow_unvalidated_stage=True))
+            # Верхняя граница проверяется без привязки к числу этапов: curriculum goal
+            # вырос с 5 до 7, и «stage 6» перестал быть недопустимым (тест ловил это).
+            run_training(SimpleNamespace(start_stage=99, allow_unvalidated_stage=True))
 
     def test_allow_unvalidated_stage_flag_and_bypass(self):
         args = build_parser().parse_args(["--start-stage", "3", "--allow-unvalidated-stage"])

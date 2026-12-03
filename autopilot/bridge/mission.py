@@ -27,7 +27,7 @@ from ..check import configure_fp32_eager
 from ..rl.benchmark import PIDILSPilot
 from ..rl.policy import ActorCriticNet
 from ..sim.dynamics import DEG, I_E, I_H, I_N, I_PHI, I_PSI, I_THETA, I_U
-from ..sim.goal_env import build_goal_observation, wrap_pi
+from ..sim.goal_env import GoalEnvConfig, build_goal_observation, wrap_pi
 from ..sim.ils_env import (
     GS_FULL_SCALE_RAD,
     GS_TAN,
@@ -214,7 +214,13 @@ class MissionPilot:
             torch.tensor(1.0, dtype=torch.float32, device=self.dev),
             torch.tensor(si["ctrl"], dtype=torch.float32, device=self.dev),
         )
-        return self.goal_policy.get_deterministic_action(obs).cpu().tolist()
+        act = self.goal_policy.get_deterministic_action(obs).cpu().tolist()
+        # Та же резидуальная поправка по скорости, что среда применяет в `GoalEnv.step`:
+        # политика обучена с ней, поэтому без неё в X-Plane она недожмёт газ.
+        kp = float(GoalEnvConfig().spd_trim_kp)
+        if kp:
+            act[3] = max(-1.0, min(1.0, act[3] - kp * (float(si["ias"]) - float(v_t))))
+        return act
 
     def step_command(
         self,
@@ -274,7 +280,16 @@ def simulate_mission_trajectory(
     goal_net = ActorCriticNet.from_checkpoint(goal_ckpt, dev) if goal_ckpt else None
     ils_net = ActorCriticNet.from_checkpoint(ils_ckpt, dev) if ils_ckpt else None
 
-    env = ILSFlightEnv(ILSEnvConfig(num_envs=1, device=str(dev), max_episode_steps=2000, use_cuda_graph=False), seed=seed)
+    # Лимит шагов считается ОТ ГЕОМЕТРИИ, а не берётся константой. Прежние 2000 шагов
+    # (80 с при 25 Гц) меньше, чем нужно на саму глиссаду: от 4800 м при 3° до торца
+    # ~4580 м по земле, это ~110 с на 42 м/с. Из-за этого mission гарантированно
+    # заканчивалась в ILS_APPROACH/go_around без касания даже при идеальном пилоте.
+    ils_dt = 0.04
+    track_m = float(dist_m) + TDZ_N_M
+    need_s = track_m / 38.0 + 45.0          # 38 м/с — нижняя граница скорости захода
+    env = ILSFlightEnv(ILSEnvConfig(num_envs=1, device=str(dev),
+                                    max_episode_steps=int(need_s / ils_dt) + 200,
+                                    use_cuda_graph=False), seed=seed)
     pid_fallback = PIDILSPilot(1, dev, dt=env.dt)
     h_start = max(240.0, (dist_m + TDZ_N_M) * GS_TAN + 20.0)
     env.reset_ils_scenario(dist_m=dist_m, lat_m=lat_m, gs_off_m=20.0, hdg_deg=hdg_deg, ias_ms=46.0, flare=True, seed=seed)

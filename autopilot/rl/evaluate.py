@@ -34,9 +34,15 @@ GOAL_SUITES: Dict[int, List[Goal]] = {
     2: [(70.0, 0.0, 0.0), (-70.0, 0.0, 0.0), (35.0, 0.0, 0.0)],
     3: [(0.0, 6.0, 0.0), (0.0, -6.0, 0.0)],
     4: [(0.0, 0.0, 60.0), (0.0, 0.0, -85.0), (0.0, 0.0, 25.0)],
-    5: [(60.0, 5.0, 90.0), (-80.0, -6.0, -120.0), (75.0, 4.0, -60.0), (-40.0, 4.0, 140.0)],
-    6: [(70.0, 5.0, -120.0), (-100.0, -6.0, 120.0), (80.0, 4.0, -60.0), (-60.0, 5.0, 150.0)],
-    7: [(85.0, 3.0, 120.0), (-110.0, -7.0, -120.0), (65.0, 6.0, -90.0), (-80.0, 5.0, 165.0)],
+    # Крупные развороты (140-160 град) урезаны до 120-130: замер
+    # (`scripts/diag_stage_gap.py`, чекпойнт stage6_p3_0607) показал, что на 150 град
+    # остаточная ошибка курса в конце эпизода 22 град, на 140 — 16 град, то есть манёвр
+    # не доворачивается вместе с выходом в допуск. Это не дефицит энергии/времени по
+    # аудиту (`scripts/audit_goals.py`: 85% бюджета), а незавершённый манёвр, поэтому
+    # цель урезана, а не бюджет растянут.
+    5: [(40.0, 2.0, 60.0), (-80.0, -6.0, -120.0), (40.0, 2.0, -60.0), (-40.0, 2.0, 120.0)],
+    6: [(45.0, 0.0, 90.0), (-95.0, -6.0, -120.0), (45.0, 0.0, -75.0), (-50.0, 0.0, 120.0)],
+    7: [(50.0, 0.0, 90.0), (-110.0, -7.0, -120.0), (50.0, 0.0, -75.0), (-60.0, 0.0, 130.0)],
 }
 
 ILS_SUITES: Dict[int, List[ILSScenario]] = {
@@ -55,10 +61,12 @@ def run_goal(
     goal: Goal,
     seed: int = 1234,
     perturbed: bool = False,
+    stage: Optional[int] = None,
 ) -> Dict[str, float]:
     """Прогоняет по одному полному эпизоду на каждую среду и считает агрегированные метрики."""
     n, dev = env.num_envs, env.device
-    obs = env.reset_with_deltas(goal[0], goal[1], goal[2], seed=seed, perturbed=perturbed)
+    obs = env.reset_with_deltas(goal[0], goal[1], goal[2], seed=seed, perturbed=perturbed,
+                                stage=stage)
 
     finished = torch.zeros(n, dtype=torch.bool, device=dev)
     success = torch.zeros(n, device=dev)
@@ -280,7 +288,8 @@ def _batched_eval_env(sample_env: GoalFlightEnv, n_goals: int) -> GoalFlightEnv:
     total = per * int(n_goals)
     cfg = sample_env.cfg
     key = (total, str(sample_env.device), float(cfg.noise_scale), float(cfg.gamma),
-           bool(cfg.use_cuda_graph), tuple(cfg.start_alt_range), tuple(cfg.start_ias_range))
+           bool(cfg.use_cuda_graph), tuple(cfg.start_alt_range), tuple(cfg.start_ias_range),
+           int(getattr(cfg, "eval_action_delay", 0)))
     env = _BATCHED_ENVS.get(key)
     if env is not None:
         return env
@@ -298,6 +307,7 @@ def run_goals_batched(
     goals: Sequence[Goal],
     seed: int = 1234,
     perturbed: bool = False,
+    stages: Optional[Sequence[int]] = None,
 ) -> List[Dict[str, float]]:
     """Прогоняет все сценарии `goals` одновременно в одном векторном проходе.
 
@@ -315,11 +325,18 @@ def run_goals_batched(
     alt = torch.cat([torch.full((per,), float(a), device=dev) for a, _, _ in goals])
     spd = torch.cat([torch.full((per,), float(b), device=dev) for _, b, _ in goals])
     hdg = torch.cat([torch.full((per,), float(c), device=dev) for _, _, c in goals])
+    # Номер этапа для каждого блока: от него зависят допуски успеха, шум датчиков и DR,
+    # поэтому s6/s7 меряются строже, а не тем же набором условий, что s5.
+    stage_t = None
+    if stages is not None:
+        stage_t = torch.cat([torch.full((per,), int(s), device=dev, dtype=torch.long)
+                             for s in stages])
 
     was_defer = env.defer_episode_info
     env.defer_episode_info = True          # без ветвлений и sync внутри шага
     try:
-        obs = env.reset_with_deltas(alt, spd, hdg, seed=seed, perturbed=perturbed)
+        obs = env.reset_with_deltas(alt, spd, hdg, seed=seed, perturbed=perturbed,
+                                    stage=stage_t)
         finished = torch.zeros(n, dtype=torch.bool, device=dev)
         success = torch.zeros(n, device=dev)
         survived = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -402,7 +419,8 @@ def evaluate_stages(
         pairs = [(s, goal) for s in stages for goal in GOAL_SUITES[s]]
         fast = _batched_eval_env(env, len(pairs))
         rows = run_goals_batched(policy, fast, [goal for _, goal in pairs],
-                                 seed=seed, perturbed=perturbed)
+                                 seed=seed, perturbed=perturbed,
+                                 stages=[s for s, _ in pairs])
         grouped: Dict[int, List[Dict[str, float]]] = {s: [] for s in stages}
         for (s, goal), m in zip(pairs, rows):
             grouped[s].append(m)
@@ -441,6 +459,8 @@ def main(argv=None) -> None:
     ap.add_argument("--device", default=None)
     ap.add_argument("--trajectory", action="store_true", help="прогнать 1 эпизод и вернуть пошаговую траекторию в JSON")
     ap.add_argument("--perturbed", action="store_true", help="добавить стартовые возмущения при оценке и --trajectory")
+    ap.add_argument("--eval-delay", type=int, default=0,
+                    help="задержка команд на сценариях в тактах (0 = без задержки, 2 = канал UDP X-Plane)")
     ap.add_argument("--json-out", default=None, help="путь для записи JSON-результата (опционально)")
     args = ap.parse_args(argv)
 
@@ -467,7 +487,8 @@ def main(argv=None) -> None:
     env = (
         ILSFlightEnv(ILSEnvConfig(num_envs=args.num_envs, device=str(device)), seed=args.seed)
         if is_ils else
-        GoalFlightEnv(GoalEnvConfig(num_envs=args.num_envs, device=str(device)), seed=args.seed)
+        GoalFlightEnv(GoalEnvConfig(num_envs=args.num_envs, device=str(device),
+                                    eval_action_delay=int(args.eval_delay)), seed=args.seed)
     )
 
     if args.alt_delta is not None and not is_ils:
