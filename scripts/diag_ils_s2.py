@@ -26,7 +26,8 @@ from autopilot.rl.policy import ActorCriticNet
 from autopilot.sim.dynamics import DEG, I_E, I_H, I_N
 from autopilot.sim.ils_env import LOC_ANT_N_M, RWY_HALF_WIDTH_M, ILSEnvConfig, ILSFlightEnv
 
-PRIORITY = ("success", "gate", "crash", "corridor", "runway", "diverged", "time_limit")
+PRIORITY = ("success", "gate", "roll", "pitch", "stall", "overspeed",
+            "corridor", "runway", "diverged", "time_limit")
 
 
 def _gate_ok(env: ILSFlightEnv, n_pos, s, h, tel) -> torch.Tensor:
@@ -75,8 +76,10 @@ def _run_scenario(policy, env, stage: int, scen, seed: int, device) -> None:
             ok = gate_seen & _gate_ok(env, n_pos, s, h, tel)
             masks: Dict[str, torch.Tensor] = {
                 "success": info["done"] & ~info["time_limit"] & ok,
-                "crash": air & ((phi.abs() > c.max_roll_deg * DEG) | (theta.abs() > c.max_pitch_deg * DEG)
-                                | (ias < c.stall_airspeed) | (ias > c.overspeed_airspeed)),
+                "roll": air & (phi.abs() > c.max_roll_deg * DEG),
+                "pitch": air & (theta.abs() > c.max_pitch_deg * DEG),
+                "stall": air & (ias < c.stall_airspeed),
+                "overspeed": air & (ias > c.overspeed_airspeed),
                 "corridor": air & ((e_pos.abs() > c.max_cross_track_m) | (n_pos > LOC_ANT_N_M)),
                 "runway": env.on_ground & ((e_pos.abs() > RWY_HALF_WIDTH_M) | (n_pos > c.rwy_length_m)),
                 "diverged": env.dyn.diverged,

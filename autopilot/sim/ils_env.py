@@ -127,7 +127,13 @@ class ILSEnvConfig:
     rwy_length_m: float = 1900.0
 
     # Терминальные ограничения
-    max_roll_deg: float = 60.0
+    max_roll_deg: float = 75.0
+    #: Было 60: на этапе 2 перехват LOC с латерали 150-220 м и курсом 15-30 град требует
+    #: 25-40 град крена, и политика, унаследованная с этапа 1, уходила за 60 град и
+    #: терминировалась на 48-м шаге (диагностика: roll=100 %, 1.9 с полёта). Штраф
+    #: `w_bank_excess` начинает работать уже с 40 град, поэтому жёсткий предел нужен как
+    #: аварийный, а не как «стена» в зоне исследования: 75 град оставляет 35 град запаса,
+    #: и уход в предел крена по-прежнему строго невыгоден.
     max_pitch_deg: float = 40.0
     stall_airspeed: float = 28.0
     overspeed_airspeed: float = 95.0
@@ -151,13 +157,11 @@ class ILSEnvConfig:
     bank_turn_extra_deg: float = 30.0
     pitch_free_deg: float = 8.0
     pitch_climb_extra_deg: float = 8.0
-    #: Штраф за крен выше предела. Было 10: на 60 град (жёсткая терминация `max_roll_deg`)
-    #: он давал всего ~2.7 против ~4.3 штрафа за `cross` 124 м, поэтому на этапе 2 политика
-    #: выбирала летальный крен и умирала (eval: s2 success/survival = 0.00 при |gs|=12 м и
-    #: |hdg|=7-10 град). При 50: 50 град -> 1.5, 60 град -> 13.7 — уход в предел крена
-    #: строго хуже любой ошибки по курсу, но штраф не перекрывает остальные термы
-    #: (вариант с 100 при lr 2e-4 разваливал политику целиком: crash за 0.8 с).
-    w_bank_excess: float = 50.0
+    #: Штраф за крен выше предела. История: 10 — политика уходила в летальные 60 град на s2;
+    #: 50 — градиент «держи крылья ровно» побеждал слежение за курсом, и этап 1 разваливался
+    #: за ~20 млн шагов (hdg-ошибка 35 град на прямом заходе). 20 — на 60 град даёт 5.5,
+    #: то есть дороже штрафа за боковое смещение 124 м (~4.3), но не перекрывает track/progress.
+    w_bank_excess: float = 20.0
     w_pitch_excess: float = 10.0
     w_beta: float = 3.0
     w_rates: float = 0.25
@@ -483,10 +487,17 @@ class ILSFlightEnv(_VectorEnvBase):
         vz_target = torch.where(self.on_ground, torch.zeros_like(vz_gs), torch.where(in_flare, torch.full_like(vz_gs, -0.7), vz_gs))
         vz_pen = -c.w_vz * ((tel["vz"] - vz_target) / 3.0) ** 2 * (~self.on_ground).float()
 
-        turn_need = (cross.abs() / 100.0).clamp(0.0, 1.0)
+        # Потребность в развороте: раньше делили на 100 м, и при cross >= 100 м (то есть
+        # ровно в режиме перехвата LOC на этапе 2) квадратичный штраф за крен обнулялся
+        # полностью — политике был выгоден максимальный крен, а на этапе 1 с малым cross
+        # тот же «максимальный крен» приводил к падению (roll=100 % за 19 с полёта).
+        # Теперь потребность растёт до 300 м, а обнуление частичное (0.6): крен 25-30 град
+        # почти бесплатен, 60 град — дороже штрафа за боковое смещение.
+        turn_need = (cross.abs() / 300.0).clamp(0.0, 1.0)
         phi_lim = (c.bank_free_deg + c.bank_turn_extra_deg * turn_need) * DEG
         th_lim = (c.pitch_free_deg + c.pitch_climb_extra_deg) * DEG
-        bank = -(c.w_phi * phi * phi * (1.0 - turn_need) + c.w_bank_excess * (phi.abs() - phi_lim).clamp_min(0.0) ** 2)
+        bank = -(c.w_phi * phi * phi * (1.0 - 0.6 * turn_need)
+                 + c.w_bank_excess * (phi.abs() - phi_lim).clamp_min(0.0) ** 2)
         pitch = -(c.w_theta * (theta.abs() - th_lim).clamp_min(0.0) ** 2)
         rates = -(c.w_rates * (p * p + q * q + r * r) + c.w_rate_excess * ((p.abs() - 0.6).clamp_min(0.0) ** 2))
         sideslip = -c.w_beta * beta * beta
