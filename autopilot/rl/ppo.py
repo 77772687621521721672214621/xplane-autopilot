@@ -321,11 +321,16 @@ class Trainer:
                    if same_reward else dict(self.live.rewards))
         self.live = LiveParams({**self.live.params, **restored}, rewards, ts.last_agent_change_update)
         if not same_reward:
-            # Чекпоинт писался с другой функцией награды: его веса и нормировка возврата
-            # относятся к другой шкале. Оставляем текущий баланс и обнуляем нормировщик.
-            self.rms.mean, self.rms.var, self.rms.count = 0.0, 1.0, 1e-4
+            # Чекпоинт писался с другой функцией награды: его веса возврата не восстанавливаем
+            # (они относятся к другой шкале), но и не обнуляем нормировщик. Замер: при
+            # обнулении (mean 0, var 1) возврат нового прогона (-2000 из-за нового штрафа)
+            # на первом же апдейте давал преимущества в ~2000 раз больше прежних, и политика
+            # разваливалась за 20 млн шагов (eval s1: 1.00 -> 0.00). Старая нормировка
+            # (mean ~-200) отличается от новой в разы, а не в тысячи раз, — этого достаточно,
+            # дальше RMS адаптируется сам.
+            self.rms.var = max(float(self.rms.var), 1.0)
             print(f"[resume] reward function changed (reward_version {getattr(ts, 'reward_version', 0)} -> "
-                  f"{REWARD_VERSION}): keeping current reward weights, resetting the return normalizer", flush=True)
+                  f"{REWARD_VERSION}): keeping current reward weights and return normalizer", flush=True)
         self._mirror_live()
         if restore_rng and "rng" in ck:
             r = ck["rng"]

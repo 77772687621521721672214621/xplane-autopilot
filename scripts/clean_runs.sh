@@ -12,8 +12,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Прогоны, которые остаются: текущий ILS-прогон и база для отката.
-KEEP_RUNS=(ils_v7_from_v1 ils_v5_fresh)
+# Прогоны, которые остаются: текущий ILS-прогон, база для отката и активный эксперимент s2.
+KEEP_RUNS=(ils_v7_from_v1 ils_v5_fresh ils_s2_fix_e)
 # Защищённые веса (не удаляются никогда).
 PROTECTED=(best/goal_best_07156.pt goal_best_07156.pt backups/best_s2_frozen/goal_best_07156.pt)
 SHA_FILE=backups/best_s2_frozen/goal_best_07156.sha256
@@ -69,7 +69,12 @@ echo
 echo "== web.log =="
 if [[ -f web.log ]]; then
   echo "  truncate web.log ($(du -h web.log | cut -f1))"
-  [[ "$DRY_RUN" == "0" ]] && : > web.log
+  if [[ "$DRY_RUN" == "0" ]]; then
+    # web.log пишет веб-пульт, запущенный от root, поэтому обычный truncate может не сработать.
+    if ! truncate -s 0 web.log 2>/dev/null; then
+      echo "  ! нет прав на web.log (владелец root): sudo truncate -s 0 web.log" >&2
+    fi
+  fi
 fi
 
 echo
