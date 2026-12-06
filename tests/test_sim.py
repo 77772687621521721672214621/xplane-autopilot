@@ -279,7 +279,11 @@ class EnvTests(unittest.TestCase):
         self.assertLessEqual(advance_threshold(5, 0.5), STAGE_CEILING[4])
         # Явно занижённый порог оператора не задирается обратно; не-goal задачи не режем.
         self.assertEqual(advance_threshold(6, 0.2), 0.2)
-        self.assertEqual(advance_threshold(6, 0.5, task="ils"), 0.5)
+        # Для ILS действует своя таблица потолков (5 этапов): порог этапа 6 тоже срезан
+        # измеренным потолком последнего ILS-этапа, а не остаётся равным 0.5.
+        from autopilot.rl.config import ILS_STAGE_CEILING
+        self.assertAlmostEqual(advance_threshold(6, 0.5, task="ils"),
+                               min(0.5, ADVANCE_CEIL_FRAC * ILS_STAGE_CEILING[-1]))
 
     def test_goal_suites_keep_big_turns_completable(self):
         """Крупные развороты eval-наборов не должны превышать измеренный предел.

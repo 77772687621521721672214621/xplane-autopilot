@@ -273,7 +273,7 @@ PARAM_BOUNDS = {
 # Безопасные границы для весов функции награды
 REWARD_BOUNDS = {
     "w_alt": (0.0, 5.0), "w_spd": (0.0, 3.0), "w_hdg": (0.0, 8.0), "w_progress": (0.0, 20.0), "w_goal_bonus": (0.0, 3.0),
-    "w_phi": (0.0, 5.0), "w_theta": (0.0, 10.0), "w_bank_excess": (0.0, 20.0), "w_pitch_excess": (0.0, 20.0),
+    "w_phi": (0.0, 5.0), "w_theta": (0.0, 10.0), "w_bank_excess": (0.0, 200.0), "w_pitch_excess": (0.0, 20.0),
     "w_beta": (0.0, 10.0), "w_rates": (0.0, 2.0), "w_rate_excess": (0.0, 10.0),
     "w_roll_rate": (0.0, 3.0), "w_smooth": (0.0, 1.5),
     "w_rud": (0.0, 3.0), "w_cross": (0.0, 3.0), "w_hdg_overshoot": (0.0, 2.0),

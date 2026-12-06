@@ -100,10 +100,12 @@ class WebControlPanelTests(unittest.TestCase):
 
         _, _, runs_raw = _req(self.base + "/api/runs")
         runs = json.loads(runs_raw)["runs"]
-        self.assertEqual(runs[0]["name"], "demo_run")
+        # В списке могут быть курируемые «лучшие из лучших» из best/, поэтому ищем по имени,
+        # а не по позиции (порядок зависит от наличия best/*.pt в каталоге проекта).
+        self.assertIn("demo_run", [r["name"] for r in runs])
         list_rm = self.hub._list_rm
         _, _, runs_raw2 = _req(self.base + "/api/runs")
-        self.assertEqual(json.loads(runs_raw2)["runs"][0]["name"], "demo_run")
+        self.assertIn("demo_run", [r["name"] for r in json.loads(runs_raw2)["runs"]])
         self.assertIs(self.hub._list_rm, list_rm)
 
         _, _, st_raw = _req(self.base + "/api/run/demo_run/state")
