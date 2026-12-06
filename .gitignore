@@ -7,3 +7,5 @@ __pycache__/
 *.pt
 *.log
 .pytest_cache/
+artifacts/*.jsonl
+artifacts/*.log

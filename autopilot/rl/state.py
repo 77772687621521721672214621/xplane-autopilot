@@ -32,6 +32,9 @@ class TrainState:
     live_params: Dict[str, Any] = field(default_factory=dict)
     reward_weights: Dict[str, float] = field(default_factory=dict)
     last_agent_change_update: Dict[str, int] = field(default_factory=dict)
+    # Версия функции награды (goal_env.REWARD_VERSION). Если она отличается от текущей,
+    # веса награды из чекпоинта не восстанавливаются: они относятся к другой шкале.
+    reward_version: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

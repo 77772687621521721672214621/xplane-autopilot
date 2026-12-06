@@ -35,7 +35,6 @@ MODULES: Tuple[ModuleSpec, ...] = (
     ModuleSpec("safety", "autopilot.sim.goal_env", "Ограничения режима полёта и аварийные завершения эпизода", "basic"),
     ModuleSpec("visualization", "autopilot.ui.tui", "Консольный TUI-монитор и управление прогоном", "active"),
     ModuleSpec("web_ui", "autopilot.ui.web", "Локальный веб-пульт управления", "active"),
-    ModuleSpec("llm_supervisor", "autopilot.agent.supervisor", "Опциональный супервайзер на локальной LLM (Ollama/Qwen)", "optional"),
     ModuleSpec("xplane_bridge", "autopilot.bridge.xplane", "UDP-адаптер телеметрии и управления для X-Plane 11", "experimental"),
 )
 
@@ -79,9 +78,11 @@ def module_map() -> Dict[str, ModuleSpec]:
 
 def run_training(args: Any, allow_unvalidated_stage: bool = False) -> None:
     """Проверяет допустимость стартового этапа и запускает PPO Trainer."""
+    from .rl.config import stages_for_task
     stage = int(getattr(args, "start_stage", 1))
-    if not (1 <= stage <= 5):
-        raise ValueError(f"Invalid start_stage={stage}: expected 1..5.")
+    n_stages = len(stages_for_task(getattr(args, "task", "goal")))
+    if not (1 <= stage <= n_stages):
+        raise ValueError(f"Invalid start_stage={stage}: expected 1..{n_stages}.")
     allowed = bool(allow_unvalidated_stage or getattr(args, "allow_unvalidated_stage", False))
     if stage != 1 and not allowed:
         raise ValueError(

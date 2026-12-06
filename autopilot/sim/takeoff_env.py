@@ -1,0 +1,339 @@
+"""
+takeoff_env.py
+==============
+Каркас RL-среды взлёта C172SP: разбег по ВПП -> подъём передней стойки (rotation)
+-> отрыв -> набор высоты круга.
+
+`BatchedFlightDynamics` не содержит шасси и контакта с ВПП, поэтому для первых
+этапов взлёта используется лёгкая кинематическая модель земли. После отрыва
+состояние можно передать в `GoalFlightEnv`/ILS. Наблюдение — те же 24 признака,
+что и в `goal_env`; цели: высота круга, IAS и курс ВПП.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Optional, Sequence, Tuple
+
+import torch
+
+from .dynamics import DEG
+from .goal_env import ACT_DIM, GOAL_OBS_DIM, build_goal_observation, wrap_pi
+from .flight_env import _VectorEnvBase
+
+TAKEOFF_NUM_STAGES: int = 5
+TAKEOFF_STAGES = (
+    ("Lineup & roll", "Разбег по осевой линии, плавный газ, удержание курса ВПП."),
+    ("Rotation", "Подъём передней стойки на Vr, отрыв при достижении скорости."),
+    ("Initial climb", "Набор 50 м над ВПП, уборка крена, стабилизация IAS."),
+    ("Climb to pattern", "Набор высоты круга 300 м без просадки скорости."),
+    ("Crosswind takeoff", "Боковой ветер, компенсация сноса и координация рулей."),
+)
+
+
+@dataclass
+class TakeoffEnvConfig:
+    num_envs: int = 256
+    device: Optional[str] = None
+    dt: float = 0.04                  # 25 Гц, как у политики
+    max_episode_steps: int = 1200     # 48 с
+    stage: int = 1
+    mix_current: float = 0.7
+    runway_length_m: float = 1500.0
+    runway_width_m: float = 30.0
+    runway_heading_deg: float = 0.0
+    v_rotate_ms: float = 27.0         # Vr C172 ~52 kt
+    v_liftoff_ms: float = 29.0
+    target_ias_ms: float = 42.0
+    climb_alt_m: float = 300.0
+    thrust_accel_ms2: float = 4.2
+    drag_k: float = 0.0022
+    rolling_friction_ms2: float = 0.15
+    max_speed_ms: float = 55.0
+    crosswind_max_ms: float = 8.0
+    tol_alt_m: float = 10.0
+    tol_ias_ms: float = 6.0
+    tol_hdg_deg: float = 15.0
+    w_progress: float = 0.02
+    w_centerline: float = 0.5
+    w_rotation: float = 0.2
+    w_climb: float = 0.01
+    w_smooth: float = 0.15
+    w_success: float = 60.0
+    w_crash: float = -60.0
+    seed: Optional[int] = None
+
+
+class TakeoffFlightEnv(_VectorEnvBase):
+    """Векторизованный каркас взлёта (кинематика ВПП -> набор высоты)."""
+
+    metadata = {"render_modes": []}
+
+    def __init__(self, cfg: Optional[TakeoffEnvConfig] = None, seed: Optional[int] = None) -> None:
+        self.cfg = cfg or TakeoffEnvConfig()
+        self.device = torch.device(self.cfg.device) if self.cfg.device else torch.device(
+            "cuda:0" if torch.cuda.is_available() else "cpu")
+        self.num_envs = n = self.cfg.num_envs
+        self.obs_dim, self.act_dim = GOAL_OBS_DIM, ACT_DIM
+        self.dt = float(self.cfg.dt)
+        self.gen = torch.Generator(device=self.device)
+        self.gen.manual_seed(int(seed if seed is not None else (self.cfg.seed or 0)))
+        dev, f32 = self.device, torch.float32
+        self.phase = torch.zeros(n, device=dev, dtype=torch.long)   # 0 разбег, 1 воздух
+        self.speed = torch.zeros(n, device=dev, dtype=f32)
+        self.dist = torch.zeros(n, device=dev, dtype=f32)
+        self.lateral = torch.zeros(n, device=dev, dtype=f32)
+        self.alt = torch.zeros(n, device=dev, dtype=f32)
+        self.vz = torch.zeros(n, device=dev, dtype=f32)
+        self.pitch = torch.zeros(n, device=dev, dtype=f32)
+        self.roll = torch.zeros(n, device=dev, dtype=f32)
+        self.heading = torch.zeros(n, device=dev, dtype=f32)
+        self.crosswind = torch.zeros(n, device=dev, dtype=f32)
+        self.step_count = torch.zeros(n, device=dev, dtype=torch.long)
+        self.prev_action = torch.zeros(n, ACT_DIM, device=dev, dtype=f32)
+        self.crash = torch.zeros(n, device=dev, dtype=torch.bool)
+        self.success = torch.zeros(n, device=dev, dtype=torch.bool)
+        self.ep_return = torch.zeros(n, device=dev, dtype=f32)
+        self.stage_id = torch.ones(n, device=dev, dtype=torch.long)
+        self.dyn = self            # совместимость с Trainer: env.dyn.gen
+        self.reset()
+
+    def _u(self, lo: float, hi: float, shape=None) -> torch.Tensor:
+        r = torch.rand(shape or (self.num_envs,), generator=self.gen, device=self.device, dtype=torch.float32)
+        return lo + (hi - lo) * r
+
+    @torch.no_grad()
+    def reset(self, seed: Optional[int] = None, options=None):
+        if seed is not None:
+            self.gen.manual_seed(int(seed))
+        n = self.num_envs
+        cur = max(1, min(TAKEOFF_NUM_STAGES, int(self.cfg.stage)))
+        stage = torch.ones(n, device=self.device, dtype=torch.long)
+        if cur > 1:
+            stage = torch.where(self._u(0, 1) < self.cfg.mix_current,
+                                torch.full_like(stage, cur),
+                                (self._u(0, 1) * cur).floor().long().clamp(1, cur))
+        self.stage_id.copy_(stage)
+        self.phase.zero_()
+        self.speed.zero_()
+        self.dist.zero_()
+        self.lateral.copy_((self._u(-1, 1) * (1.0 if cur >= 5 else 0.25)).clamp(-3.0, 3.0))
+        self.alt.zero_()
+        self.vz.zero_()
+        self.pitch.zero_()
+        self.roll.zero_()
+        self.heading.fill_(float(self.cfg.runway_heading_deg) * DEG)
+        self.crosswind.copy_(torch.where(stage >= 5, self._u(-self.cfg.crosswind_max_ms, self.cfg.crosswind_max_ms),
+                                         torch.zeros(n, device=self.device)))
+        self.step_count.zero_()
+        self.prev_action.zero_()
+        self.crash.zero_()
+        self.success.zero_()
+        self.ep_return.zero_()
+        return self._observation(), {}
+
+    def _air_data(self) -> Tuple[torch.Tensor, ...]:
+        ias = self.speed.clamp_min(1.0)
+        gamma = torch.atan2(self.vz, ias)
+        theta = (self.pitch + gamma).clamp(-0.4, 0.4)
+        zero = torch.zeros_like(ias)
+        return ias, zero, self.vz, self.roll, theta, zero, zero, zero, zero
+
+    def _observation(self) -> torch.Tensor:
+        ias, _, vz, phi, theta, p, q, r, beta = self._air_data()
+        h_t = torch.full_like(ias, self.cfg.climb_alt_m)
+        v_t = torch.full_like(ias, self.cfg.target_ias_ms)
+        psi_t = torch.full_like(ias, float(self.cfg.runway_heading_deg) * DEG)
+        ones = torch.ones_like(ias)
+        return build_goal_observation(self.alt, ias, vz, phi, theta, p, q, r, beta, self.heading,
+                                      h_t, v_t, psi_t, ones, ones, ones, self.prev_action)
+
+    @torch.no_grad()
+    def step(self, actions):
+        a = torch.as_tensor(actions, dtype=torch.float32, device=self.device).clamp(-1, 1)
+        c = self.cfg
+        thr = 0.5 * (a[:, 3] + 1.0)
+        ground = self.phase == 0
+
+        # Разбег: тяга, сопротивление, трение; РН удерживает осевую линию.
+        accel = c.thrust_accel_ms2 * thr - c.drag_k * self.speed * self.speed - c.rolling_friction_ms2
+        self.speed.copy_(torch.where(ground, (self.speed + accel * self.dt).clamp(0, c.max_speed_ms), self.speed))
+        self.dist.copy_(torch.where(ground, self.dist + self.speed * self.dt, self.dist))
+        side = a[:, 2] * 0.10 * self.dt * (self.speed / max(1.0, c.v_rotate_ms)) + self.crosswind * 0.002
+        self.lateral.copy_(torch.where(ground, self.lateral + side, self.lateral))
+        rotate = (self.speed >= 0.82 * c.v_rotate_ms) & (a[:, 0] > 0.1)
+        pitch_rate = torch.where(rotate, a[:, 0] * 0.22 * self.dt, -0.05 * self.pitch * self.dt)
+        self.pitch.copy_(torch.where(ground, (self.pitch + pitch_rate).clamp(0.0, 0.22), self.pitch))
+        self.roll.copy_(torch.where(ground, (a[:, 1] * 0.02 * self.dt).clamp(-0.05, 0.05), self.roll))
+
+        liftoff = ground & (self.speed >= c.v_liftoff_ms) & (self.pitch >= 4.0 * DEG)
+        self.phase.copy_(torch.where(liftoff, torch.ones_like(self.phase), self.phase))
+        self.alt.copy_(torch.where(liftoff, torch.full_like(self.alt, 0.5), self.alt))
+        self.vz.copy_(torch.where(liftoff, torch.full_like(self.vz, 0.8), self.vz))
+
+        # Набор: энергетическая модель (тяга/сопротивление/наклон траектории).
+        air = ~ground
+        gamma = torch.atan2(self.vz, self.speed.clamp_min(1.0))
+        acc_air = c.thrust_accel_ms2 * thr - c.drag_k * self.speed * self.speed - 9.80665 * torch.sin(gamma)
+        self.speed.copy_(torch.where(air, (self.speed + acc_air * self.dt).clamp(0, c.max_speed_ms), self.speed))
+        desired_vz = (a[:, 0] * 3.0 + (self.pitch - 0.08) * self.speed * 0.35).clamp(-3.0, 4.0)
+        self.vz.copy_(torch.where(air, self.vz + (desired_vz - self.vz) * min(1.0, self.dt / 0.5), self.vz))
+        self.alt.copy_(torch.where(air, (self.alt + self.vz * self.dt).clamp_min(0.0), self.alt))
+        self.roll.copy_(torch.where(air, (self.roll + a[:, 1] * 0.5 * self.dt).clamp(-0.8, 0.8), self.roll))
+        self.heading.copy_(wrap_pi(self.heading + a[:, 2] * 0.45 * self.dt))
+        pitch_target = (0.06 + a[:, 0] * 0.10).clamp(-0.2, 0.3)
+        self.pitch.copy_(torch.where(air, self.pitch + (pitch_target - self.pitch) * self.dt, self.pitch))
+
+        overrun = ground & (self.dist > c.runway_length_m)
+        crash_air = air & ((self.alt <= 0.0) | (self.roll.abs() > 55 * DEG) | (self.pitch.abs() > 30 * DEG)
+                           | (self.speed < 24.0))
+        self.crash.copy_(self.crash | overrun | crash_air)
+        hdg_err = wrap_pi(self.heading - float(c.runway_heading_deg) * DEG)
+        # Этапы 1–2 засчитывают отрыв/набор, 3 — 120 м, 4–5 — высоту круга 300 м.
+        stage_alt = torch.where(self.stage_id <= 2, torch.full_like(self.alt, 30.0),
+                                torch.where(self.stage_id == 3, torch.full_like(self.alt, 120.0),
+                                            torch.full_like(self.alt, c.climb_alt_m)))
+        ok = (air & (self.alt >= stage_alt - c.tol_alt_m)
+              & ((self.speed - c.target_ias_ms).abs() <= c.tol_ias_ms)
+              & (hdg_err.abs() <= c.tol_hdg_deg * DEG))
+        self.success.copy_(self.success | ok)
+
+        d_act = a - self.prev_action
+        reward = (0.15 + c.w_progress * self.speed
+                  - c.w_centerline * (self.lateral / c.runway_width_m) ** 2
+                  + c.w_rotation * torch.where(self.speed > 0.8 * c.v_rotate_ms, self.pitch, torch.zeros_like(self.pitch))
+                  + c.w_climb * self.alt
+                  - c.w_smooth * (d_act * d_act).sum(-1))
+        self.prev_action.copy_(a)
+        self.step_count += 1
+        truncated = self.step_count >= c.max_episode_steps
+        terminated = self.crash | self.success
+        done = terminated | truncated
+        reward = reward + torch.where(self.success, torch.full_like(reward, c.w_success),
+                                      torch.where(self.crash, torch.full_like(reward, c.w_crash),
+                                                  torch.zeros_like(reward)))
+        self.ep_return += reward
+        final_obs = self._observation()
+        final_alt_err = (self.alt - c.climb_alt_m).abs()
+        final_spd_err = (self.speed - c.target_ias_ms).abs()
+        final_hdg_err = wrap_pi(self.heading - float(c.runway_heading_deg) * DEG).abs() / DEG
+        ids = torch.nonzero(done, as_tuple=False).squeeze(-1)
+        ep_return = self.ep_return.clone()
+        ep_len = self.step_count.clone()
+        info = {"done": done, "time_limit": truncated.clone(), "terminated": terminated,
+                "final_observation": final_obs.clone(),
+                "success": self.success.clone(), "stage": self.stage_id.clone(),
+                "episode_return": ep_return.clone(),
+                "final_alt_err_m": final_alt_err,
+                "final_stage_alt_err_m": (self.alt - stage_alt).abs(),
+                "final_spd_err_ms": final_spd_err,
+                "final_hdg_err_deg": final_hdg_err}
+        if ids.numel():
+            info.update(
+                episode_ids=ids,
+                episode_return=ep_return[ids],
+                episode_length=ep_len[ids],
+                episode_success=self.success[ids].to(torch.float32),
+                episode_stage=self.stage_id[ids],
+                episode_alt_err=final_alt_err[ids],
+                episode_spd_err=final_spd_err[ids],
+                episode_hdg_err_deg=final_hdg_err[ids],
+            )
+            self._reset_ids(ids)
+        else:
+            empty_l = torch.empty(0, device=self.device, dtype=torch.long)
+            empty_f = torch.empty(0, device=self.device, dtype=torch.float32)
+            info.update(episode_ids=empty_l, episode_length=empty_l, episode_stage=empty_l,
+                        episode_alt_err=empty_f, episode_spd_err=empty_f, episode_hdg_err_deg=empty_f)
+        return final_obs, reward, terminated, truncated, info
+
+    @torch.no_grad()
+    def _reset_ids(self, ids: torch.Tensor) -> None:
+        m = int(ids.numel())
+        cur = max(1, min(TAKEOFF_NUM_STAGES, int(self.cfg.stage)))
+        stage = torch.ones(m, device=self.device, dtype=torch.long)
+        if cur > 1:
+            stage = torch.where(self._u(0, 1, (m,)) < self.cfg.mix_current,
+                                torch.full_like(stage, cur),
+                                (self._u(0, 1, (m,)) * cur).floor().long().clamp(1, cur))
+        self.stage_id[ids] = stage
+        self.phase[ids] = 0
+        self.speed[ids] = 0
+        self.dist[ids] = 0
+        self.lateral[ids] = (self._u(-1, 1, (m,)) * (1.0 if cur >= 5 else 0.25)).clamp(-3.0, 3.0)
+        self.alt[ids] = 0
+        self.vz[ids] = 0
+        self.pitch[ids] = 0
+        self.roll[ids] = 0
+        self.heading[ids] = float(self.cfg.runway_heading_deg) * DEG
+        self.crosswind[ids] = torch.where(
+            stage >= 5, self._u(-self.cfg.crosswind_max_ms, self.cfg.crosswind_max_ms, (m,)),
+            torch.zeros(m, device=self.device))
+        self.step_count[ids] = 0
+        self.prev_action[ids] = 0
+        self.crash[ids] = False
+        self.success[ids] = False
+        self.ep_return[ids] = 0
+
+    def stage_target_alt(self) -> torch.Tensor:
+        """Целевая высота успеха для текущего этапа curriculum."""
+        return torch.where(self.stage_id <= 2, torch.full_like(self.alt, 30.0),
+                           torch.where(self.stage_id == 3, torch.full_like(self.alt, 120.0),
+                                       torch.full_like(self.alt, float(self.cfg.climb_alt_m))))
+
+    def set_curriculum(self, stage: int, mix_current: Optional[float] = None) -> None:
+        self.cfg.stage = max(1, min(TAKEOFF_NUM_STAGES, int(stage)))
+        if mix_current is not None:
+            self.cfg.mix_current = float(mix_current)
+
+    def close(self, **kwargs) -> None:
+        pass
+
+
+@torch.no_grad()
+def evaluate_takeoff(policy, env: TakeoffFlightEnv, stages: Optional[Sequence[int]] = None,
+                     seed: int = 1234) -> Dict[int, Dict[str, float]]:
+    """Оценка успеха взлёта по этапам (для авто-curriculum и отчётов)."""
+    stages = list(stages) if stages is not None else list(range(1, TAKEOFF_NUM_STAGES + 1))
+    out: Dict[int, Dict[str, float]] = {}
+    for stage in stages:
+        env.set_curriculum(stage, mix_current=1.0)
+        obs, _ = env.reset(seed=seed + stage)
+        n = env.num_envs
+        success = torch.zeros(n, device=env.device)
+        alt_err = torch.zeros(n, device=env.device)
+        spd_err = torch.zeros(n, device=env.device)
+        hdg_err = torch.zeros(n, device=env.device)
+        alive = torch.ones(n, device=env.device, dtype=torch.bool)
+        for _ in range(env.cfg.max_episode_steps):
+            action = policy.get_deterministic_action(obs)
+            obs, _, term, trunc, info = env.step(action)
+            done = info["done"]
+            if bool(done.any()):
+                ids = torch.nonzero(done, as_tuple=False).squeeze(-1)
+                success[ids] = info["success"][ids].to(torch.float32)
+                alt_err[ids] = info["final_stage_alt_err_m"][ids]
+                spd_err[ids] = info["final_spd_err_ms"][ids]
+                hdg_err[ids] = info["final_hdg_err_deg"][ids] * DEG
+                alive[ids] = False
+                if not bool(alive.any()):
+                    break
+        out[stage] = {
+            "success": float(success.mean().item()),
+            "alt_err_m": float(alt_err.mean().item()),
+            "spd_err_ms": float(spd_err.mean().item()),
+            "hdg_err_deg": float(hdg_err.mean().item() / DEG),
+        }
+    return out
+
+
+if __name__ == "__main__":
+    # Smoke: 256 разбегов + отрыв под полным газом.
+    env = TakeoffFlightEnv(TakeoffEnvConfig(num_envs=256, stage=1, device="cpu"), seed=1)
+    env.reset(seed=1)
+    act = torch.tensor([[0.35, 0.0, 0.0, 1.0]] * env.num_envs)
+    for _ in range(400):
+        obs, rew, term, trunc, info = env.step(act)
+    print(f"phase air={int((env.phase == 1).sum())}/{env.num_envs}, alt={env.alt.mean():.1f} m, "
+          f"speed={env.speed.mean():.1f} m/s, crashes={int(env.crash.sum())}, success={int(env.success.sum())}")
+

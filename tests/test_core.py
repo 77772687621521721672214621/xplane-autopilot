@@ -32,7 +32,9 @@ class CoreRegistryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_training(SimpleNamespace(start_stage=0, allow_unvalidated_stage=True))
         with self.assertRaises(ValueError):
-            run_training(SimpleNamespace(start_stage=6, allow_unvalidated_stage=True))
+            # Верхняя граница проверяется без привязки к числу этапов: curriculum goal
+            # вырос с 5 до 7, и «stage 6» перестал быть недопустимым (тест ловил это).
+            run_training(SimpleNamespace(start_stage=99, allow_unvalidated_stage=True))
 
     def test_allow_unvalidated_stage_flag_and_bypass(self):
         args = build_parser().parse_args(["--start-stage", "3", "--allow-unvalidated-stage"])
@@ -59,9 +61,12 @@ class CoreRegistryTests(unittest.TestCase):
         self.assertEqual(auto_batch_config(False, 0.0), (128, 8192))
         args = build_parser().parse_args([])
         self.assertEqual((args.num_envs, args.minibatch_size), (0, 0))
-        self.assertAlmostEqual(args.gamma, 0.995)
-        self.assertAlmostEqual(args.gae_lambda, 0.97)
+        self.assertAlmostEqual(args.gamma, 0.998)
+        self.assertAlmostEqual(args.gae_lambda, 0.98)
+        self.assertTrue(args.adapt_lr)
+        self.assertEqual(args.eval_envs, 256)
         self.assertEqual(REWARD_BOUNDS["w_vz"], (0.0, 10.0))
+        self.assertEqual(REWARD_BOUNDS["w_success_bonus"], (0.0, 200.0))
         self.assertEqual((LAUNCH_PRESETS["p100_turbo"]["num_envs"], LAUNCH_PRESETS["p100_turbo"]["minibatch_size"]), (16384, 65536))
 
         turbo = build_parser().parse_args(["--preset", "p100_turbo", "--total-timesteps", "300000000"])

@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from autopilot.rl.config import PARAMS, PARAM_BY_NAME, build_parser, defaults, parse_value, to_argv
+from autopilot.rl.config import (PARAMS, PARAM_BY_NAME, build_parser, defaults, explicit_params, parse_value,
+                                 to_argv)
 from autopilot.ui.runctl import RunManager, pid_alive
 from autopilot.ui.tui import fmt_num, fmt_time, sparkline
 
@@ -33,6 +34,13 @@ class ConfigTests(unittest.TestCase):
     def test_names_unique(self):
         names = [p.name for p in PARAMS]
         self.assertEqual(len(names), len(set(names)))
+
+    def test_explicit_params_detects_only_passed_flags(self):
+        argv = ["--lr", "5e-6", "--ent-coef=0.002", "--no-auto-curriculum", "--run-name", "x", "--lr"]
+        self.assertEqual(set(explicit_params(argv)), {"lr", "ent_coef", "auto_curriculum", "run_name"})
+        self.assertEqual(explicit_params([]), [])
+        # Значения по умолчанию, не переданные флагами, не считаются явными
+        self.assertNotIn("vf_coef", explicit_params(to_argv(defaults())))
 
 
 class RunManagerTests(unittest.TestCase):

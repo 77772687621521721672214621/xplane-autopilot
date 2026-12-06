@@ -82,13 +82,26 @@ ILS_STAGE_TABLE = (
 # (h, ias, vz, phi, theta, p, q, r, beta, psi, n, e)
 ILS_NOISE_STD = (1.0, 0.6, 0.2, 0.005, 0.005, 0.01, 0.01, 0.01, 0.005, 0.005, 3.0, 3.0)
 
+#: Масштаб domain randomization (масса/аэродинамика/эффективность рулей/тяга/порывы)
+#: по этапам ILS. Раньше ILS-среда нигде не передавала `dr_scale` и использовала
+#: значение по умолчанию 1.0: каждый эпизод (и каждый eval!) летал на случайно
+#: искажённом самолёте со случайными порывами до 1.5 м/с, из-за чего этап 1 «без ветра»
+#: был недостижим, eval не воспроизводился, а PID валил одно из зеркальных условий s2.
+ILS_STAGE_DR = (0.0, 0.15, 0.30, 0.50, 0.80)
+
+#: Допуски ворот успеха по этапам ILS (s1 точный заход; s2 перехват — грубее;
+#: s3 гашение на глиссаде — среднее; s4/s5 касание оценивается отдельно).
+ILS_STAGE_TOL_LAT = (20.0, 45.0, 30.0, 20.0, 20.0)
+ILS_STAGE_TOL_GS = (10.0, 18.0, 14.0, 10.0, 10.0)
+ILS_STAGE_TOL_SPD = (4.0, 5.0, 6.0, 4.0, 4.0)
+
 
 @dataclass
 class ILSEnvConfig:
     num_envs: int = 1024
     device: Optional[str] = None
     decimation: int = 2
-    max_episode_steps: int = 1600       # 64 с при 25 Гц (хватает для захода с 3-4 км до касания)
+    max_episode_steps: int = 3200       # 128 с при 25 Гц: заход с 4.2 км при 42-56 м/с + пробег
     stage: int = 1
     mix_current: float = 0.5
 
@@ -141,6 +154,7 @@ class ILSEnvConfig:
     w_rates: float = 0.25
     w_rate_excess: float = 2.0
     w_smooth: float = 0.15
+    w_cross: float = 1.0                # квадратичный штраф за боковое смещение (сильнее у ворот)
     w_vz: float = 1.5
     w_speed_band: float = 0.3
     survival_bonus: float = 0.3
@@ -191,6 +205,14 @@ class ILSFlightEnv(_VectorEnvBase):
         self.stage = int(self.cfg.stage)
         self.mix_current = float(self.cfg.mix_current)
         self.stage_tab = torch.tensor(ILS_STAGE_TABLE, device=dev, dtype=f32)
+        # Индекс 0 не используется (этапы 1..5), поэтому первая строка — заглушка.
+        self._dr_tab = torch.tensor((0.0,) + tuple(ILS_STAGE_DR), device=dev, dtype=f32)
+        if len(ILS_STAGE_DR) != ILS_NUM_STAGES:
+            raise ValueError(f"ILS_STAGE_DR must have {ILS_NUM_STAGES} entries, got {len(ILS_STAGE_DR)}")
+        # Индекс 0 — резерв для eval-сценариев без явного этапа (равен этапу 1).
+        self._tol_lat_t = torch.tensor((self.cfg.tol_lat_m,) + ILS_STAGE_TOL_LAT, device=dev, dtype=f32)
+        self._tol_gs_t = torch.tensor((self.cfg.tol_gs_m,) + ILS_STAGE_TOL_GS, device=dev, dtype=f32)
+        self._tol_spd_t = torch.tensor((self.cfg.tol_spd_ms,) + ILS_STAGE_TOL_SPD, device=dev, dtype=f32)
         self._stage_t = torch.tensor(self.stage, device=dev, dtype=torch.long)
         self._mix_t = torch.tensor(self.mix_current, device=dev, dtype=f32)
         self._synced_stage = self.stage
@@ -241,7 +263,7 @@ class ILSFlightEnv(_VectorEnvBase):
             dec = max(1, int(self.cfg.decimation))
             self._g_act = torch.zeros(n, ACT_DIM, device=dev, dtype=f32)
             self._g_norm = torch.empty(dec * 3 + 36, n, device=dev, dtype=f32)
-            self._g_unif = torch.empty(40, n, device=dev, dtype=f32)
+            self._g_unif = torch.empty(42, n, device=dev, dtype=f32)
             self._ensure_cuda_graph(preserve_state=False)
 
         self._reset_idx(torch.arange(n, device=dev))
@@ -286,6 +308,7 @@ class ILSFlightEnv(_VectorEnvBase):
             h_center=torch.full((n,), h0, device=dev),
             ias_center=torch.full((n,), v0, device=dev),
             perturbed=torch.zeros(n, device=dev),
+            dr_scale=0.0,
         )
         self.dyn.state[:, I_N] = -float(dist_m)
         self.dyn.state[:, I_E] = float(lat_m)
@@ -442,7 +465,9 @@ class ILSFlightEnv(_VectorEnvBase):
         progress = c.w_progress * (self.prev_err - cur_err).sum(dim=-1)
         self.prev_err.copy_(cur_err)
 
-        on_beam = (gs_err.abs() < c.tol_gs_m) & (cross.abs() < c.tol_lat_m) & (spd_err.abs() < c.tol_spd_ms)
+        on_beam = ((gs_err.abs() < self._tol_gs_t[self.stage_id])
+                   & (cross.abs() < self._tol_lat_t[self.stage_id])
+                   & (spd_err.abs() < self._tol_spd_t[self.stage_id]))
         goal_bonus = c.w_goal_bonus * on_beam.to(torch.float32)
 
         vz_gs = (-tel["ias"] * GS_TAN - gs_err * 0.08).clamp(-5.0, 2.0)
@@ -457,6 +482,12 @@ class ILSFlightEnv(_VectorEnvBase):
         rates = -(c.w_rates * (p * p + q * q + r * r) + c.w_rate_excess * ((p.abs() - 0.6).clamp_min(0.0) ** 2))
         sideslip = -c.w_beta * beta * beta
         smooth = -c.w_smooth * (d_act * d_act).sum(dim=-1)
+        # Квадратичный штраф за боковое смещение: pseudo-Huber в `track` насыщается и
+        # даёт слабый градиент при больших cross (перехват LOC на этапе 2), из-за чего
+        # политика «недоразворачивала». Усиливаем ближе к торцу ВПП.
+        cross_q = (cross / 60.0).clamp(-4.0, 4.0) ** 2
+        near_gate = (dist_tdz < 600.0).to(torch.float32)
+        cross_pen = -c.w_cross * cross_q * (0.5 + 0.5 * near_gate)
         survive = torch.full_like(track, c.survival_bonus)
 
         # Касание ВПП: первичное (в воздухе -> на земле) или прохождение ворот захода на этапах 1..3
@@ -485,20 +516,23 @@ class ILSFlightEnv(_VectorEnvBase):
         else:
             flare_success = good_touch
 
-        good_gate = gate_pass & (cross.abs() <= c.tol_lat_m) & (gs_err.abs() <= c.tol_gs_m) & (spd_err.abs() <= c.tol_spd_ms)
+        good_gate = (gate_pass
+                     & (cross.abs() <= self._tol_lat_t[self.stage_id])
+                     & (gs_err.abs() <= self._tol_gs_t[self.stage_id])
+                     & (spd_err.abs() <= self._tol_spd_t[self.stage_id]))
         success_done = torch.where(self.flare_mode > 0.5, flare_success, good_gate)
 
         # На пробеге поощряем сброс газа и торможение по осевой
         thr_01 = 0.5 * (action[:, 3].clamp(-1.0, 1.0) + 1.0)
         rollout_shaping = (-0.5 * thr_01 - 0.5 * _pseudo_huber(hdg_err / (5.0 * DEG))) * self.on_ground.float()
         td_bonus = c.touchdown_bonus * (good_touch.to(torch.float32) * (0.5 if c.rollout_enabled else 1.0) + rollout_done.to(torch.float32))
-        reward = survive + track + progress + goal_bonus + bank + pitch + rates + sideslip + smooth + vz_pen + rollout_shaping + td_bonus
+        reward = survive + track + progress + goal_bonus + bank + pitch + rates + sideslip + smooth + cross_pen + vz_pen + rollout_shaping + td_bonus
 
         if c.log_reward_terms:
             self.reward_terms = {
                 "survive": survive, "track": track, "progress": progress, "goal_bonus": goal_bonus,
                 "bank": bank, "pitch": pitch, "rates": rates, "sideslip": sideslip,
-                "smooth": smooth, "speed_band": td_bonus, "vz_pen": vz_pen,
+                "smooth": smooth, "cross_q": cross_pen, "speed_band": td_bonus, "vz_pen": vz_pen,
             }
         bad_touch = (air_touch & ~good_touch) | (gate_pass & ~good_gate)
         return reward, bad_touch, success_done
@@ -531,14 +565,16 @@ class ILSFlightEnv(_VectorEnvBase):
         v_start = tab[:, 5] + (tab[:, 6] - tab[:, 5]) * unif[6]
         h_start = ((dist + TDZ_N_M) * GS_TAN + gs_off).clamp_min(25.0)
         pert = (unif[7] < c.perturbed_fraction).to(torch.float32) * 0.3
+        dr_env = self._dr_tab[stage]
 
-        dyn.reset_masked(mask, h_center=h_start, ias_center=v_start, perturbed=pert, unif_28=unif[8:36], turb_noise=turb)
+        dyn.reset_masked(mask, h_center=h_start, ias_center=v_start, perturbed=pert,
+                         unif_28=unif[8:38], turb_noise=turb, dr_scale=dr_env)
         # Сдвигаем координаты старта на траверз ВПП и задаём ветер этапа
         n_new = -dist
         e_new = lat
         psi_new = c.rwy_heading_rad + hdg
-        w_spd = tab[:, 7] * unif[36]
-        w_dir = unif[37] * (2.0 * math.pi)
+        w_spd = tab[:, 7] * unif[38]
+        w_dir = unif[39] * (2.0 * math.pi)
         dyn.state[:, I_N] = torch.where(mask, n_new, dyn.state[:, I_N])
         dyn.state[:, I_E] = torch.where(mask, e_new, dyn.state[:, I_E])
         dyn.state[:, 8] = torch.where(mask, psi_new, dyn.state[:, 8])
@@ -572,7 +608,7 @@ class ILSFlightEnv(_VectorEnvBase):
 
     def _graph_sig(self) -> Tuple[Any, ...]:
         c = self.cfg
-        return (c.decimation, c.max_episode_steps, c.w_alt, c.w_spd, c.w_hdg, c.w_progress,
+        return (c.decimation, c.max_episode_steps, c.w_alt, c.w_spd, c.w_hdg, c.w_cross, c.w_progress,
                 c.w_goal_bonus, c.w_vz, c.touchdown_bonus, c.terminal_penalty, c.noise_scale)
 
     def _step_graph_body(self) -> None:
@@ -599,7 +635,8 @@ class ILSFlightEnv(_VectorEnvBase):
         self.ep_return.add_(reward)
         self.prev_action.copy_(self._g_act)
         if c.log_reward_terms and self.reward_terms:
-            self._ep_term_means.copy_(torch.stack([self.reward_terms[k] for k in REWARD_TERM_KEYS[:-1]] + [term_pen]).mean(dim=-1))
+            zero = torch.zeros_like(term_pen)
+            self._ep_term_means.copy_(torch.stack([self.reward_terms.get(k, zero) for k in REWARD_TERM_KEYS[:-1]] + [term_pen]).mean(dim=-1))
 
         obs_pre = self._compute_observation(tel, noise=no_pre)
         done = terminated | truncated
