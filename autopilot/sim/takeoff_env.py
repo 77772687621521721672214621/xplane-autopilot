@@ -73,7 +73,7 @@ class TakeoffEnvConfig:
     w_timeout: float = 100.0
     #: Курс: без этого члена политика набирала 200 м, но разворачивалась на 116 град
     #: (eval s1: alt_err 96 м, hdg_err 116) — успех требует |hdg| <= 15.
-    w_heading: float = 1.0
+    w_heading: float = 2.0
     #: Мягкий штраф за переразгон выше полосы успеха (42 +- 6 м/с).
     w_speed_hi: float = 0.1
     #: И за недобор скорости: без него политика набирала 200 м на 34 м/с (spd_err 7.7
@@ -181,8 +181,8 @@ class TakeoffFlightEnv(_VectorEnvBase):
         self.dist.copy_(torch.where(ground, self.dist + self.speed * self.dt, self.dist))
         side = a[:, 2] * 0.10 * self.dt * (self.speed / max(1.0, c.v_rotate_ms)) + self.crosswind * 0.002
         self.lateral.copy_(torch.where(ground, self.lateral + side, self.lateral))
-        rotate = (self.speed >= 0.82 * c.v_rotate_ms) & (a[:, 0] > 0.1)
-        pitch_rate = torch.where(rotate, a[:, 0] * 0.22 * self.dt, -0.05 * self.pitch * self.dt)
+        rotate = self.speed >= 0.82 * c.v_rotate_ms
+        pitch_rate = torch.where(rotate, a[:, 0].clamp_min(0.0) * 0.22 * self.dt, -0.05 * self.pitch * self.dt)
         self.pitch.copy_(torch.where(ground, (self.pitch + pitch_rate).clamp(0.0, 0.22), self.pitch))
         self.roll.copy_(torch.where(ground, (a[:, 1] * 0.02 * self.dt).clamp(-0.05, 0.05), self.roll))
 

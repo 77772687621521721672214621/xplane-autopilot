@@ -35,16 +35,16 @@ if [[ -z "$PY" ]]; then
   exit 3
 fi
 
-RUN="${RUN:-ils_s4_flare}"
-STAGE="${STAGE:-4}"                  # 4 = flare & touchdown, 5 = full ILS + crosswind
+RUN="${RUN:-ils_s5_crosswind}"
+STAGE="${STAGE:-5}"                  # 4 = flare & touchdown, 5 = full ILS + crosswind
 NUM_ENVS="${NUM_ENVS:-32768}"        # максимум скорости: 32k сред (p100_speed)
 MINIBATCH="${MINIBATCH:-65536}"
 EVAL_ENVS="${EVAL_ENVS:-64}"
 EVAL_INTERVAL="${EVAL_INTERVAL:-40}"  # как в p100_speed: редкая оценка экономит больше, чем даёт
 TOTAL="${TOTAL:-60000000000}"
-MIX="${MIX:-0.35}"                   # 0.35 держит повторение пройденных этапов (не даёт забыть s1)
-ANCHOR="${ANCHOR:-0.05}"
-LR="${LR:-5e-5}"                     # fine-tune этапа 4: 1e-4 на этой стадии разваливал s1 (ret -730 в прошлой сессии)
+MIX="${MIX:-0.5}"                   # 0.35 держит повторение пройденных этапов (не даёт забыть s1)
+ANCHOR="${ANCHOR:-0.2}"
+LR="${LR:-1e-5}"                     # fine-tune этапа 4: 1e-4 на этой стадии разваливал s1 (ret -730 в прошлой сессии)
 RUNDIR="runs/$RUN"
 LOG="$RUNDIR/train.log"
 CKPT="$RUNDIR/checkpoints/latest.pt"
