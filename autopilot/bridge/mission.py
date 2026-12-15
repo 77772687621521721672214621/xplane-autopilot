@@ -45,6 +45,7 @@ from .xplane import (
     BridgeConfig,
     ControlSmoother,
     check_safety_envelope,
+    install_sigterm_handler,
     make_udp_client,
     no_telemetry_hint,
     throttle_action,
@@ -433,6 +434,7 @@ def run_xplane_mission(
 ) -> None:
     """Подключает единого диспетчера миссии к X-Plane 11 по UDP (RREF/DREF или плагин XPlaneConnect)."""
     configure_fp32_eager()
+    install_sigterm_handler()
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     goal_net = ActorCriticNet.from_checkpoint(goal_ckpt, dev)
     ils_net = ActorCriticNet.from_checkpoint(ils_ckpt, dev) if ils_ckpt else None
@@ -521,6 +523,11 @@ def run_xplane_mission(
     except KeyboardInterrupt:
         print("\n[mission] остановлено оператором.", flush=True)
     finally:
+        if not shadow:
+            try:
+                client.set_override(False)
+            except Exception:
+                pass
         if record_fp is not None:
             record_fp.close()
         client.close()

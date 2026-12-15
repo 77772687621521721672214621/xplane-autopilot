@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import signal
 import socket
 import struct
 import time
@@ -584,6 +585,19 @@ def _obs_list(obs) -> List[float]:
     return [float(v) for v in vals]
 
 
+def install_sigterm_handler() -> None:
+    """SIGTERM -> KeyboardInterrupt, чтобы `finally` успел снять override в X-Plane.
+
+    По умолчанию Python завершается по SIGTERM, не выполняя `finally`, и сим остаётся
+    в override с залипшими рулями (наблюдали после `kill` моста и «Стоп» в пульте).
+    """
+
+    def _handler(signum, frame):  # noqa: ANN001, ARG001
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _handler)
+
+
 def run_bridge(checkpoint: str, cfg: BridgeConfig, device: Optional[str] = None, max_steps: int = 0) -> None:
     """Основной цикл: телеметрия X-Plane -> политика -> сглаженные команды в X-Plane."""
     import torch
@@ -592,6 +606,7 @@ def run_bridge(checkpoint: str, cfg: BridgeConfig, device: Optional[str] = None,
     from ..sim.goal_env import GoalEnvConfig, build_goal_observation
 
     configure_fp32_eager()
+    install_sigterm_handler()
     checkpoint = resolve_checkpoint_path(checkpoint)
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     policy = ActorCriticNet.from_checkpoint(checkpoint, dev)
@@ -755,6 +770,11 @@ def run_bridge(checkpoint: str, cfg: BridgeConfig, device: Optional[str] = None,
     except KeyboardInterrupt:
         print("\n[bridge] остановлено оператором.", flush=True)
     finally:
+        if not cfg.shadow:
+            try:
+                client.set_override(False)      # отпускаем рули, иначе сим «залипает»
+            except Exception:
+                pass
         if record_fp is not None:
             record_fp.close()
         client.close()

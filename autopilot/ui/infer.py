@@ -229,10 +229,16 @@ class InferApp:
             if not self.running():
                 return {"ok": True, "note": "не запущено"}
             assert self.proc is not None
-            try:
-                self.proc.send_signal(signal.SIGTERM)
-                self.proc.wait(timeout=5.0)
-            except Exception:
+            # SIGINT сначала: мост ловит KeyboardInterrupt и снимает override в X-Plane.
+            # SIGTERM/kill — только как страховка, они оставляют рули залипшими.
+            for sig, timeout in ((signal.SIGINT, 4.0), (signal.SIGTERM, 3.0)):
+                try:
+                    self.proc.send_signal(sig)
+                    self.proc.wait(timeout=timeout)
+                    break
+                except Exception:
+                    continue
+            else:
                 try:
                     self.proc.kill()
                 except Exception:
