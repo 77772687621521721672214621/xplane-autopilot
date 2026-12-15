@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Прогоны, которые остаются: актуальный (s2/s3), его источник и база для отката.
-KEEP_RUNS=(ils_s2_fix_h ils_s2_fix_e ils_v7_from_v1 ils_v5_fresh)
+KEEP_RUNS=(ils_s2_fix_h ils_s5_crosswind takeoff_v1 ils_v5_fresh)
 # Защищённые веса (не удаляются никогда).
 PROTECTED=(best/goal_best_07156.pt goal_best_07156.pt backups/best_s2_frozen/goal_best_07156.pt)
 SHA_FILE=backups/best_s2_frozen/goal_best_07156.sha256

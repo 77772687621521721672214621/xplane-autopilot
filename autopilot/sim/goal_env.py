@@ -76,6 +76,16 @@ NUM_STAGES: int = 7
 #    Слишком сильный штраф делал выгодным «лететь с крыльями ровно» (s1 разваливался за
 #    ~20 млн шагов: hdg 35 град на прямом заходе), а жёсткий предел 60 град не оставлял
 #    запаса для исследования перехвата LOC.
+# 14 (ILS): в награде появились `w_vz_flare` (выравнивание до -0.7 м/с ниже 20 м) и
+#    `w_hdg_align` (выравнивание по оси ВПП в ближней зоне), а на пробеге скорость и высота
+#    больше не штрафуются. Замер `best.pt` на s4: касание vz=-2.41 при лимите 2.2 и
+#    штраф скорости на пробеге давал -12/шаг, из-за чего успешная посадка стоила
+#    ~-600..-2000 против -20 за аварию (s4 = 0.00 на 2.7 млрд шагов).
+# ВАЖНО: версия оставлена 13 намеренно. Прогон ils_s2_fix_h обучался с version 13 и
+# своими живыми весами (survival 1.5, terminal 60, w_phi 0.6, w_bank 8); смена версии
+# сбросила бы их на дефолты и вместе с новыми штрафами сместила бы возврат на ~2000,
+# что ломает политику за десятки миллионов шагов (проверено: eval s1 1.00 -> 0.00).
+# Новые слагаемые добавляются с умеренными весами; нормировщик возврата совместим.
 REWARD_VERSION: int = 13
 SENSOR_KEYS = ("h", "ias", "vz", "phi", "theta", "p", "q", "r", "beta", "psi")
 
@@ -370,6 +380,7 @@ REWARD_TERM_KEYS = (
     # Диагностика (нулевой вклад в награду): без неё не видно, что политика держит руль
     # в упоре и летит со скольжением 14 град — ни один лог этого не показывал.
     "abs_beta", "abs_p", "cross_ctrl",
+    "vz_flare", "hdg_align",
     "success", "terminal_penalty",
 )
 
@@ -695,8 +706,9 @@ class GoalFlightEnv(_VectorEnvBase):
 
         if c.log_reward_terms and self.reward_terms:
             self.reward_terms["success"] = success_bonus
+            zero = torch.zeros_like(term_pen)
             self._ep_term_means.copy_(
-                torch.stack([self.reward_terms[k] for k in REWARD_TERM_KEYS[:-1]] + [term_pen]).mean(dim=-1)
+                torch.stack([self.reward_terms.get(k, zero) for k in REWARD_TERM_KEYS[:-1]] + [term_pen]).mean(dim=-1)
             )
             self.reward_terms["terminal_penalty"] = term_pen
 

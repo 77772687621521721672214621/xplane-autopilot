@@ -54,13 +54,81 @@ class ILSEnvTests(unittest.TestCase):
         self.assertEqual(ok_map[0], 1.0)
         self.assertEqual(ok_map[1], 0.0)
 
+    def test_ground_rollout_is_not_punished(self):
+        """Пробег: скорость/высота не штрафуются, иначе посадка хуже аварии (замер -12/шаг)."""
+        from autopilot.sim.ils_env import ILSEnvConfig, ILSFlightEnv
+
+        env = ILSFlightEnv(ILSEnvConfig(num_envs=1, device="cpu", noise_scale=0.0), seed=1)
+        env.reset_ils_scenario(dist_m=700.0, lat_m=5.0, flare=True, seed=1)
+        s = env.dyn.state
+        s[0, :3] = torch.tensor([30.0, 0.0, 0.0])
+        s[0, 6:9] = 0.0
+        s[0, 9:12] = torch.tensor([300.0, 5.0, 0.0])
+        env.on_ground[:] = True
+        env.flare_mode[:] = 1.0
+        env.stage_id[:] = 4
+        rew, _, succ = env._compute_reward(env.dyn.telemetry(), env.dyn.current_action())
+        self.assertFalse(bool(succ[0]))
+        self.assertGreater(float(env.reward_terms["track"][0]), -0.5)
+        self.assertGreater(float(rew[0]), -1.0)      # до фикса было -12.0
+
+    def test_flare_penalty_teaches_soft_touchdown(self):
+        from autopilot.sim.ils_env import ILSEnvConfig, ILSFlightEnv
+
+        env = ILSFlightEnv(ILSEnvConfig(num_envs=1, device="cpu", noise_scale=0.0), seed=2)
+        env.reset_ils_scenario(dist_m=900.0, lat_m=0.0, flare=True, seed=2)
+        s = env.dyn.state
+        s[0, :3] = torch.tensor([40.0, 0.0, 3.0])    # vz = -3.0 м/с
+        s[0, 6:9] = 0.0
+        s[0, 9:12] = torch.tensor([-300.0, 0.0, 10.0])
+        env.on_ground[:] = False
+        env.flare_mode[:] = 1.0
+        env.stage_id[:] = 4
+        env._compute_reward(env.dyn.telemetry(), env.dyn.current_action())
+        self.assertLess(float(env.reward_terms["vz_flare"][0]), -0.5)
+
+        s[0, 2] = 0.7                                 # vz = -0.7 м/с: цель flare
+        env._compute_reward(env.dyn.telemetry(), env.dyn.current_action())
+        self.assertAlmostEqual(float(env.reward_terms["vz_flare"][0]), 0.0, places=6)
+
+    def test_firm_touchdown_within_gear_limit_is_success(self):
+        """-2.4 м/с — жёстко, но в пределах шасси C172 (лимит 3.0), это не авария."""
+        from autopilot.sim.ils_env import ILSEnvConfig, ILSFlightEnv
+
+        env = ILSFlightEnv(ILSEnvConfig(num_envs=1, device="cpu", noise_scale=0.0,
+                                        rollout_enabled=False), seed=3)
+        env.reset_ils_scenario(dist_m=100.0, lat_m=0.0, flare=True, seed=3)
+        s = env.dyn.state
+        s[0, :3] = torch.tensor([40.0, 0.0, 2.4])
+        s[0, 6:9] = 0.0
+        s[0, 9:12] = torch.tensor([300.0, 0.0, 0.2])
+        _, _, term, _, info = env.step(torch.zeros(1, 4))
+        self.assertTrue(bool(term[0]))
+        self.assertAlmostEqual(float(info["episode_success"][0]), 1.0)
+
+    def test_success_on_touchdown_ends_episode_without_rollout(self):
+        """Посадка засчитывается по касанию: пробег в модели без руления не гейт."""
+        from autopilot.sim.ils_env import ILSEnvConfig, ILSFlightEnv
+
+        env = ILSFlightEnv(ILSEnvConfig(num_envs=1, device="cpu", noise_scale=0.0,
+                                        rollout_enabled=True), seed=4)
+        env.reset_ils_scenario(dist_m=100.0, lat_m=0.0, flare=True, seed=4)
+        s = env.dyn.state
+        s[0, :3] = torch.tensor([40.0, 0.0, 2.4])
+        s[0, 6:9] = 0.0
+        s[0, 9:12] = torch.tensor([280.0, 14.0, 0.2])
+        _, _, term, _, info = env.step(torch.zeros(1, 4))
+        self.assertTrue(bool(term[0]))
+        self.assertAlmostEqual(float(info["episode_success"][0]), 1.0)
+
     def test_rollout_steering_braking_and_pid_benchmark(self):
         from autopilot.bridge.mission import MissionPhase, MissionPilot, simulate_mission_trajectory
         from autopilot.rl.benchmark import PIDILSPilot, run_stress_benchmark
         from autopilot.sim.ils_env import ILSEnvConfig, ILSFlightEnv
 
         # 1. Проверяем переход на пробег и торможение до < 5 м/с
-        env = ILSFlightEnv(ILSEnvConfig(num_envs=1, device="cpu", noise_scale=0.0, rollout_enabled=True), seed=2)
+        env = ILSFlightEnv(ILSEnvConfig(num_envs=1, device="cpu", noise_scale=0.0, rollout_enabled=True,
+                                        success_on_touchdown=False), seed=2)
         env.reset_ils_scenario(dist_m=100.0, lat_m=0.0, gs_off_m=0.0, flare=True, seed=2)
         env.dyn.state[0, 9] = 300.0
         env.dyn.state[0, 10] = 0.0

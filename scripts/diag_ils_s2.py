@@ -12,6 +12,7 @@ diag_ils_s2.py
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 from typing import Dict
@@ -73,9 +74,25 @@ def _run_scenario(policy, env, stage: int, scen, seed: int, device) -> None:
         if bool(done.any()):
             air = ~env.on_ground
             phi, theta, ias = tel["phi"], tel["theta"], tel["ias"]
+            # Успех берём из среды, а не из допусков ворот на конечном состоянии:
+            # жёсткое касание при попадании в ворота раньше считалось «success».
+            success_now = torch.zeros(env.num_envs, device=env.device)
+            ids = info["episode_ids"]
+            if ids.numel():
+                success_now[ids] = info["episode_success"]
+            flare_done = done & (env.flare_mode > 0.5)
+            if bool(flare_done.any()):
+                vzz = tel["vz"][flare_done]
+                hdg = (env.cfg.rwy_heading_rad - tel["psi"][flare_done] + math.pi) % (2 * math.pi) - math.pi
+                print(f"  касание/пробег: n={n_pos[flare_done].mean():.0f}м "
+                      f"|cross|={e_pos[flare_done].abs().mean():.1f}м vz={vzz.mean():.2f} "
+                      f"(|vz|max {vzz.abs().max():.2f}) ias={tel['ias'][flare_done].mean():.1f} "
+                      f"|hdg|={hdg.abs().mean() / DEG:.1f} (max {hdg.abs().max() / DEG:.1f}) "
+                      f"phi={tel['phi'][flare_done].abs().max() / DEG:.1f} "
+                      f"success={int((success_now > 0.5)[flare_done].sum())}/{int(flare_done.sum())}", flush=True)
             ok = gate_seen & _gate_ok(env, n_pos, s, h, tel)
             masks: Dict[str, torch.Tensor] = {
-                "success": info["done"] & ~info["time_limit"] & ok,
+                "success": info["done"] & ~info["time_limit"] & (success_now > 0.5),
                 "roll": air & (phi.abs() > c.max_roll_deg * DEG),
                 "pitch": air & (theta.abs() > c.max_pitch_deg * DEG),
                 "stall": air & (ias < c.stall_airspeed),

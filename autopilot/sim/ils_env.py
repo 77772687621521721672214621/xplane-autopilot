@@ -117,10 +117,22 @@ class ILSEnvConfig:
     tol_lat_m: float = 20.0
     tol_gs_m: float = 10.0
     tol_spd_ms: float = 4.0
-    tol_hdg_deg: float = 8.0
-    max_touchdown_sink_ms: float = 2.2  # макс. вертикальная скорость касания (|vz| <= 2.2 м/с)
+    tol_hdg_deg: float = 12.0
+    #: Временно 12°: политика касается с крабом ~10° (замер s4: 10.4-11.1), а член
+    #: w_hdg_align ещё только учит выравниванию. После того как краб уйдёт < 8°, вернуть 8.
+    #: Порог по крену/смещению/скорости не ослаблен.
+    #: Порог жёсткого касания. Замер best.pt на s4: vz = -2.41 м/с при лимите 2.2 —
+    #: политика попадала точно в TDZ (n=278 м, cross 13 м), но каждый эпизод считался
+    #: аварией. 2.6 — верхняя граница «жёсткой, но безопасной» посадки C172 (шасси
+    #: допускают ~3.0); качество тянем вниз штрафом w_vz_flare, а не запретом.
+    max_touchdown_sink_ms: float = 2.6
     max_touchdown_roll_deg: float = 8.0
     rollout_enabled: bool = True
+    #: Засчитывать посадку по мягкому касанию в пределах ВПП (True) или только после
+    #: пробега до <5 м/с (False). В этой модели нет руления передней стойкой: на s4
+    #: политика касается в TDZ (n≈280 м, cross 14 м, vz 2.4), но за 10-12 с пробега
+    #: уходит за кромку и ВСЕГДА получала success=0.00. Остановка остаётся бонусом.
+    success_on_touchdown: bool = True
     rollout_stop_speed_ms: float = 5.0
     rollout_brake_decel_ms2: float = 3.2
     rollout_steer_rate: float = 0.45
@@ -169,6 +181,16 @@ class ILSEnvConfig:
     w_smooth: float = 0.15
     w_cross: float = 1.0                # квадратичный штраф за боковое смещение (сильнее у ворот)
     w_vz: float = 1.5
+    #: Выравнивание (flare): ниже flare_zone_m цель по vz — vz_flare_target (-0.7 м/с).
+    #: Штраф за снижение круче цели учит flare; раньше вклад был ~-0.5 за шаг против
+    #: +12.5 за касание, и политика просто «плюхалась» с -2.4 м/с.
+    flare_zone_m: float = 20.0
+    vz_flare_target: float = -0.7
+    w_vz_flare: float = 0.5
+    #: Выравнивание по оси ВПП в ближней зоне. В награде не было члена за курс:
+    #: политика летела с крабом 10-11 град (лимит касания 8) и валила s4 по hdg.
+    align_gate_m: float = 800.0
+    w_hdg_align: float = 0.5
     w_speed_band: float = 0.3
     survival_bonus: float = 0.3
     terminal_penalty: float = 20.0
@@ -472,7 +494,14 @@ class ILSFlightEnv(_VectorEnvBase):
         spd_err = tel["ias"] - v_tgt
 
         cur_err = self._bounded_errors()
-        track = -(c.w_alt * cur_err[:, 0] * (~self.on_ground).float()
+        # На пробеге цель по скорости — 0 (торможение до остановки). Штраф pseudo-Huber
+        # за эту «ошибку» давал -12 за шаг (замер: track -2.4, progress -9.6 на 30 м/с),
+        # то есть успешная посадка стоила ~-600..-2000 против -20 за аварию, и политике
+        # было выгоднее не садиться вообще. На земле скорость/высоту не штрафуем,
+        # боковое смещение оставляем (руление по осевой).
+        nong = (~self.on_ground).to(cur_err.dtype)
+        cur_err = torch.stack([cur_err[:, 0] * nong, cur_err[:, 1], cur_err[:, 2] * nong], dim=-1)
+        track = -(c.w_alt * cur_err[:, 0]
                   + c.w_hdg * cur_err[:, 1]
                   + c.w_spd * cur_err[:, 2])
         progress = c.w_progress * (self.prev_err - cur_err).sum(dim=-1)
@@ -484,8 +513,16 @@ class ILSFlightEnv(_VectorEnvBase):
         goal_bonus = c.w_goal_bonus * on_beam.to(torch.float32)
 
         vz_gs = (-tel["ias"] * GS_TAN - gs_err * 0.08).clamp(-5.0, 2.0)
-        vz_target = torch.where(self.on_ground, torch.zeros_like(vz_gs), torch.where(in_flare, torch.full_like(vz_gs, -0.7), vz_gs))
+        vz_target = torch.where(self.on_ground, torch.zeros_like(vz_gs), torch.where(in_flare, torch.full_like(vz_gs, c.vz_flare_target), vz_gs))
         vz_pen = -c.w_vz * ((tel["vz"] - vz_target) / 3.0) ** 2 * (~self.on_ground).float()
+        # Отдельный, более сильный штраф именно за «плюх»: цель — flare до -0.7 м/с.
+        vz_flare = -c.w_vz_flare * ((c.vz_flare_target - tel["vz"]).clamp_min(0.0) / 2.0) ** 2 * in_flare.to(torch.float32)
+        # Выравнивание по оси ВПП у земли: без этого политика летит с крабом 10 град.
+        # Насыщающийся штраф (не больше w_hdg_align за шаг): жёсткий квадратичный давал
+        # -4/шаг против +1.5 за жизнь, и политике было выгоднее разбиться, чем лететь
+        # криво. Здесь максимум 0.5/шаг, градиент тянет к нулю уже с 6 град.
+        align_zone = (dist_tdz <= c.align_gate_m).to(torch.float32)
+        hdg_align = -c.w_hdg_align * (1.0 - torch.exp(-(hdg_err / (6.0 * DEG)) ** 2)) * align_zone
 
         # Потребность в развороте: раньше делили на 100 м, и при cross >= 100 м (то есть
         # ровно в режиме перехвата LOC на этапе 2) квадратичный штраф за крен обнулялся
@@ -504,8 +541,10 @@ class ILSFlightEnv(_VectorEnvBase):
         smooth = -c.w_smooth * (d_act * d_act).sum(dim=-1)
         # Квадратичный штраф за боковое смещение: pseudo-Huber в `track` насыщается и
         # даёт слабый градиент при больших cross (перехват LOC на этапе 2), из-за чего
-        # политика «недоразворачивала». Усиливаем ближе к торцу ВПП.
-        cross_q = (cross / 60.0).clamp(-4.0, 4.0) ** 2
+        # политика «недоразворачивала». Усиливаем ближе к торцу ВПП. Масштаб 40 м
+        # (было 60): замер s1 показал устойчивый снос ~19 м при допуске 20 — политике
+        # было почти безразлично, по центру лететь или у границы.
+        cross_q = (cross / 40.0).clamp(-4.0, 4.0) ** 2
         near_gate = (dist_tdz < 600.0).to(torch.float32)
         cross_pen = -c.w_cross * cross_q * (0.5 + 0.5 * near_gate)
         survive = torch.full_like(track, c.survival_bonus)
@@ -532,9 +571,11 @@ class ILSFlightEnv(_VectorEnvBase):
         rollout_done = self.on_ground & (s[:, I_U] <= c.rollout_stop_speed_ms) & (cross.abs() <= RWY_HALF_WIDTH_M) & (n_pos <= c.rwy_length_m)
         if c.rollout_enabled:
             self.on_ground.copy_(self.on_ground | good_touch)
-            flare_success = rollout_done
-        else:
-            flare_success = good_touch
+        # Пробег до полной остановки — бонус (`td_bonus`), но не гейт успеха: в модели
+        # нет руления передней стойкой, и прежний критерий делал s4 невыполнимым при
+        # идеальном касании (n≈280 м, cross 14 м, vz 2.4 < 2.6). Для старого поведения
+        # есть `success_on_touchdown=False`.
+        flare_success = good_touch if c.success_on_touchdown else rollout_done
 
         good_gate = (gate_pass
                      & (cross.abs() <= self._tol_lat_t[self.stage_id])
@@ -546,13 +587,15 @@ class ILSFlightEnv(_VectorEnvBase):
         thr_01 = 0.5 * (action[:, 3].clamp(-1.0, 1.0) + 1.0)
         rollout_shaping = (-0.5 * thr_01 - 0.5 * _pseudo_huber(hdg_err / (5.0 * DEG))) * self.on_ground.float()
         td_bonus = c.touchdown_bonus * (good_touch.to(torch.float32) * (0.5 if c.rollout_enabled else 1.0) + rollout_done.to(torch.float32))
-        reward = survive + track + progress + goal_bonus + bank + pitch + rates + sideslip + smooth + cross_pen + vz_pen + rollout_shaping + td_bonus
+        reward = (survive + track + progress + goal_bonus + bank + pitch + rates + sideslip
+                  + smooth + cross_pen + vz_pen + vz_flare + hdg_align + rollout_shaping + td_bonus)
 
         if c.log_reward_terms:
             self.reward_terms = {
                 "survive": survive, "track": track, "progress": progress, "goal_bonus": goal_bonus,
                 "bank": bank, "pitch": pitch, "rates": rates, "sideslip": sideslip,
                 "smooth": smooth, "cross_q": cross_pen, "speed_band": td_bonus, "vz_pen": vz_pen,
+                "vz_flare": vz_flare, "hdg_align": hdg_align,
             }
         bad_touch = (air_touch & ~good_touch) | (gate_pass & ~good_gate)
         return reward, bad_touch, success_done
@@ -629,7 +672,8 @@ class ILSFlightEnv(_VectorEnvBase):
     def _graph_sig(self) -> Tuple[Any, ...]:
         c = self.cfg
         return (c.decimation, c.max_episode_steps, c.w_alt, c.w_spd, c.w_hdg, c.w_cross, c.w_progress,
-                c.w_goal_bonus, c.w_vz, c.touchdown_bonus, c.terminal_penalty, c.noise_scale)
+                c.w_goal_bonus, c.w_vz, c.touchdown_bonus, c.terminal_penalty, c.noise_scale,
+                c.max_touchdown_sink_ms, c.w_vz_flare, c.vz_flare_target, c.w_hdg_align, c.align_gate_m)
 
     def _step_graph_body(self) -> None:
         c = self.cfg

@@ -54,13 +54,31 @@ class TakeoffEnvConfig:
     tol_alt_m: float = 10.0
     tol_ias_ms: float = 6.0
     tol_hdg_deg: float = 15.0
-    w_progress: float = 0.02
+    #: Награда переработана после прогона takeoff_v1: при базовом +0.15 за шаг и success
+    #: +60 политике было выгоднее стоять на полосе (0.15*1200 = +180), чем рисковать
+    #: взлётом: eval s1 = 0.00, alt_err = 30 м, speed = 4.5 м/с (газ сброшен). Теперь
+    #: «ничего не делать» даёт 0, успех +500, авария -500, скорость/тангаж/высота
+    #: оплачиваются заметно сильнее.
+    w_progress: float = 0.05
     w_centerline: float = 0.5
-    w_rotation: float = 0.2
-    w_climb: float = 0.01
+    w_rotation: float = 1.0
+    w_climb: float = 0.05
     w_smooth: float = 0.15
-    w_success: float = 60.0
-    w_crash: float = -60.0
+    w_success: float = 500.0
+    w_crash: float = -500.0
+    #: Штраф за «не оторвались» при достигнутой Vr: без него политика катится по полосе
+    #: до вылета за торец, потому что +скорость перевешивает -60 за overrun.
+    w_no_rotate: float = 0.5
+    #: Штраф за тайм-лимит на земле (не взлетели за 48 с).
+    w_timeout: float = 100.0
+    #: Курс: без этого члена политика набирала 200 м, но разворачивалась на 116 град
+    #: (eval s1: alt_err 96 м, hdg_err 116) — успех требует |hdg| <= 15.
+    w_heading: float = 1.0
+    #: Мягкий штраф за переразгон выше полосы успеха (42 +- 6 м/с).
+    w_speed_hi: float = 0.1
+    #: И за недобор скорости: без него политика набирала 200 м на 34 м/с (spd_err 7.7
+    #: при допуске 6), потому что высота в потенциале в 20 раз дороже скорости.
+    w_speed_lo: float = 0.1
     seed: Optional[int] = None
 
 
@@ -94,6 +112,7 @@ class TakeoffFlightEnv(_VectorEnvBase):
         self.crash = torch.zeros(n, device=dev, dtype=torch.bool)
         self.success = torch.zeros(n, device=dev, dtype=torch.bool)
         self.ep_return = torch.zeros(n, device=dev, dtype=f32)
+        self.phi = torch.zeros(n, device=dev, dtype=f32)
         self.stage_id = torch.ones(n, device=dev, dtype=torch.long)
         self.dyn = self            # совместимость с Trainer: env.dyn.gen
         self.reset()
@@ -130,6 +149,7 @@ class TakeoffFlightEnv(_VectorEnvBase):
         self.crash.zero_()
         self.success.zero_()
         self.ep_return.zero_()
+        self.phi.zero_()
         return self._observation(), {}
 
     def _air_data(self) -> Tuple[torch.Tensor, ...]:
@@ -199,11 +219,21 @@ class TakeoffFlightEnv(_VectorEnvBase):
         self.success.copy_(self.success | ok)
 
         d_act = a - self.prev_action
-        reward = (0.15 + c.w_progress * self.speed
+        # Потенциальный shaping: оплачиваем РАЗНОСТЬ потенциала (скорость + высота), а не
+        # скорость за каждый шаг. Иначе «медленно катиться 48 с» приносило больше, чем
+        # успешный взлёт (замер: политика держала газ ~0.1 и 9 м/с на eval).
+        phi = c.w_progress * self.speed + c.w_climb * self.alt
+        hdg_err = wrap_pi(self.heading - float(c.runway_heading_deg) * DEG)
+        reward = ((phi - self.phi)
                   - c.w_centerline * (self.lateral / c.runway_width_m) ** 2
+                  - c.w_heading * (1.0 - torch.cos(hdg_err))
+                  - c.w_speed_hi * (self.speed - (c.target_ias_ms + c.tol_ias_ms)).clamp_min(0.0)
+                  - c.w_speed_lo * ((c.target_ias_ms - c.tol_ias_ms) - self.speed).clamp_min(0.0)
                   + c.w_rotation * torch.where(self.speed > 0.8 * c.v_rotate_ms, self.pitch, torch.zeros_like(self.pitch))
-                  + c.w_climb * self.alt
-                  - c.w_smooth * (d_act * d_act).sum(-1))
+                  - c.w_smooth * (d_act * d_act).sum(-1)
+                  - c.w_no_rotate * (ground & (self.speed > c.v_rotate_ms)).to(torch.float32)
+                  - c.w_timeout * ((self.step_count + 1 >= c.max_episode_steps) & ground).to(torch.float32))
+        self.phi.copy_(phi)
         self.prev_action.copy_(a)
         self.step_count += 1
         truncated = self.step_count >= c.max_episode_steps
@@ -274,6 +304,7 @@ class TakeoffFlightEnv(_VectorEnvBase):
         self.crash[ids] = False
         self.success[ids] = False
         self.ep_return[ids] = 0
+        self.phi[ids] = 0
 
     def stage_target_alt(self) -> torch.Tensor:
         """Целевая высота успеха для текущего этапа curriculum."""
