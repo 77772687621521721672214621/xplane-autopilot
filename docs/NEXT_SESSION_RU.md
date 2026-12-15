@@ -62,6 +62,51 @@
 При обучении s5 стоит следить за `hdg_err` в eval; если снова уползёт к 20 град —
 поднимать `w_heading` 2.0 -> 4.0 следующим прогоном, а не крутить lr.
 
+## Инференс: как летать тремя моделями
+
+Формат наблюдений совместим (`obs_spec_version = 2`): у goal/takeoff — 24 признака, у ILS — 28.
+
+| Роль | Файл | Что делает |
+|---|---|---|
+| взлёт | `models/takeoff.pt` | разбег, подъём передней стойки, отрыв, набор (s1-s5) |
+| маршрут | `models/cruise.pt` | `goal_best_07156.pt`: ALT / IAS / HDG по задатчикам |
+| посадка | `models/ils_landing.pt` | LOC/GS, выравнивание, касание, пробег |
+
+Копии лежат в `models/` (сервер и ноут) и в `~/xplane-models/` (эталоны: chmod 444 + sha256).
+
+Пульт `python -m autopilot infer` (:1489) теперь показывает три списка — Goal / ILS /
+Takeoff, режим «X-Plane: взлёт с ВПП + миссия». CLI:
+
+```bash
+python -m autopilot mission --goal-checkpoint models/cruise.pt \
+    --ils-checkpoint models/ils_landing.pt --takeoff-checkpoint models/takeoff.pt \
+    --rwy-hdg 90 --rwy-elev 12 --xplane --control --record artifacts/flight.jsonl
+```
+
+**Политика взлёта видит другое наблюдение**, чем `build_goal_observation` (она обучалась
+на своей кинематической модели земли):
+
+* высота — **AGL** относительно ВПП (0 на полосе), цель `h_t = 300` м;
+* в слоте тангажа — `pitch + gamma` (угол набора), а не чистый pitch;
+* `p = q = r = beta = 0` — в среде они не моделируются.
+
+Это инкапсулировано в `autopilot/rl/takeoff_pilot.py` (+ тесты
+`tests/test_takeoff_pilot.py`). Прямой `bridge --checkpoint models/takeoff.pt` тоже
+полетит, но наблюдение будет смещено на высоту аэродрома и угол набора.
+
+Фазы (`bridge/mission.py`): `TAKEOFF -> CRUISE -> ILS_APPROACH -> FLARE -> ROLLOUT`
+(+`GO_AROUND`). Включение взлёта: на ВПП, IAS <= 8 м/с, |hdg - ось ВПП| <= 8 град.
+Передача маршрутной политике: 120 м AGL, vz >= 0.5 м/с, |крен| <= 12 град (блендинг 0.8 с).
+На разбеге аварийный конверт смотрит `min_ias = 0` — иначе override сбрасывался бы до отрыва.
+
+Ограничения:
+
+1. Takeoff-политика не видела настоящей 6-DoF земли: первый живой прогон покажет
+   sim-to-real; при расхождении поднимать `handoff_agl_m` (120 -> 200 м).
+2. Взлёт только в X-Plane (`--xplane`): автономный `simulate_mission_trajectory`
+   стартует уже в воздухе на глиссаде.
+3. Пробег после касания (ROLLOUT) — ILS-политика: руления передней стойкой в модели нет.
+
 Дальше:
 
 1. Вернуть `ils_s5_crosswind` (`w_cross=2.5` уже в `control.jsonl`): цель s5 >= 0.3 при

@@ -34,6 +34,7 @@ _MODES = {
     "shadow": ["--xplane"],                               # миссия в X-Plane (только чтение)
     "control": ["--xplane", "--control"],                 # миссия в X-Plane (управление)
     "mission": [],                                        # полная миссия: маршрут + посадка
+    "takeoff": ["--xplane", "--control"],                 # взлёт с ВПП + миссия в X-Plane
 }
 
 
@@ -41,6 +42,7 @@ def _ckpt_list(root: Path) -> Dict[str, List[str]]:
     """Чекпойнты проекта: корень + checkpoints/*.pt + best/*.pt + runs/*/checkpoints/best.pt."""
     goal: List[str] = []
     ils: List[str] = []
+    takeoff: List[str] = []
     best = sorted(root.glob("best/*.pt"))
     best_names = {p.name for p in best}
     cands = (
@@ -48,11 +50,17 @@ def _ckpt_list(root: Path) -> Dict[str, List[str]]:
         + [p for p in sorted(root.glob("*.pt")) if p.name not in best_names]
         + sorted(root.glob("checkpoints/*.pt"))
         + sorted(root.glob("runs/*/checkpoints/best.pt"))
+        + sorted(root.glob("models/*.pt"))
     )
     for p in cands:
         rel = str(p.relative_to(root))
-        (ils if "ils" in p.name.lower() or "ils" in str(p.parent).lower() else goal).append(rel)
-    return {"goal": goal, "ils": ils}
+        if "takeoff" in p.name.lower():
+            takeoff.append(rel)
+        elif "ils" in p.name.lower() or "ils" in str(p.parent).lower():
+            ils.append(rel)
+        else:
+            goal.append(rel)
+    return {"goal": goal, "ils": ils, "takeoff": takeoff}
 
 
 class InferApp:
@@ -158,9 +166,10 @@ class InferApp:
                 return {"ok": False, "error": f"неизвестный режим {mode!r}"}
             goal = str(body.get("goal_checkpoint") or "").strip()
             ils = str(body.get("ils_checkpoint") or "").strip()
+            takeoff = str(body.get("takeoff_checkpoint") or "").strip()
             if not goal:
                 return {"ok": False, "error": "нужен goal-чекпойнт"}
-            for name in (goal, ils):
+            for name in (goal, ils, takeoff):
                 if name and not (self.root / name).exists():
                     return {"ok": False, "error": f"нет файла {name}"}
 
@@ -180,6 +189,8 @@ class InferApp:
                 cmd = [python_executable(), "-m", "autopilot", "mission", "--goal-checkpoint", goal]
                 if ils:
                     cmd += ["--ils-checkpoint", ils]
+                if takeoff:
+                    cmd += ["--takeoff-checkpoint", takeoff]
                 cmd += _MODES[mode]
 
             if mode not in ("sim", "fly", "mission"):
@@ -188,13 +199,20 @@ class InferApp:
                 cmd += ["--host", str(body.get("host") or "127.0.0.1"), "--transport", transport]
                 cmd += ["--xpc-port", str(port_val)] if transport == "xpc" else ["--port", str(port_val)]
 
-            keys = (("alt", "--alt"), ("ias", "--ias"), ("hdg", "--hdg")) if (is_goal or is_fly) else (
-                ("dist", "--dist"), ("lat", "--lat"), ("hdg", "--hdg"), ("crosswind", "--crosswind")
-            )
-            for key, flag in keys:
-                val = body.get(key)
-                if val not in (None, ""):
-                    cmd += [flag, str(float(val))]
+            if mode == "takeoff":
+                # Взлёт: геометрия ВПП вместо сценария захода.
+                for key, flag in (("rwy_hdg", "--rwy-hdg"), ("rwy_elev", "--rwy-elev")):
+                    val = body.get(key)
+                    if val not in (None, ""):
+                        cmd += [flag, str(float(val))]
+            else:
+                keys = (("alt", "--alt"), ("ias", "--ias"), ("hdg", "--hdg")) if (is_goal or is_fly) else (
+                    ("dist", "--dist"), ("lat", "--lat"), ("hdg", "--hdg"), ("crosswind", "--crosswind")
+                )
+                for key, flag in keys:
+                    val = body.get(key)
+                    if val not in (None, ""):
+                        cmd += [flag, str(float(val))]
             cmd += ["--record", str(self.rec_path)]
 
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -275,10 +293,16 @@ pre{margin:0;white-space:pre-wrap;font-size:11.5px;max-height:240px;overflow:aut
    <option value="mission">Симулятор: Mission + ILS</option>
    <option value="shadow">X-Plane: миссия (shadow, только чтение)</option>
    <option value="control">X-Plane: миссия (управление)</option>
+   <option value="takeoff">X-Plane: взлёт с ВПП + миссия</option>
   </select>
   <label>Модель маршрута (Goal)</label><select id="goal"></select>
   <div id="ilsWrap" style="display:none">
    <label>Модель посадки (ILS)</label><select id="ils"></select>
+  </div>
+  <div id="toWrap" style="display:none">
+   <label>Модель взлёта (Takeoff)</label><select id="takeoff"></select>
+   <div class="row"><div><label>Курс ВПП, °</label><input id="rwyhdg" type="number" value="0"></div>
+    <div><label>Высота ВПП, м</label><input id="rwyelev" type="number" value="0"></div></div>
   </div>
   <div id="ilsParams" style="display:none">
    <div class="row"><div><label>Удаление до торца, м</label><input id="dist" type="number" value="2000"></div>
@@ -377,6 +401,7 @@ function syncMode(){
   const isFly = (m === "fly");
   const mission = !isGoal && !isFly;
   $("ilsWrap").style.display = mission ? "block" : "none";
+  $("toWrap").style.display = (m === "takeoff") ? "block" : "none";
   $("ilsParams").style.display = mission ? "block" : "none";
   $("xpWrap").style.display = (m === "sim" || m === "mission" || m === "fly") ? "none" : "block";
   const mcp = $("mcpCard"); if(mcp) mcp.style.display = (isGoal || isFly) ? "block" : "none";
@@ -434,7 +459,7 @@ async function poll(){
     $("mode").textContent = s.mode;
     $("elapsed").textContent = s.running ? s.elapsed + " s" : "";
     if(s.checkpoints){ const j = JSON.stringify(s.checkpoints); if(j !== JSON.stringify(ck)){ ck = s.checkpoints;
-      fill("goal", ck.goal); fill("ils", ck.ils); } }
+      fill("goal", ck.goal); fill("ils", ck.ils); fill("takeoff", ck.takeoff || []); } }
     const t = s.telemetry || {};
     $("phasePill").textContent = t.phase || "—";
     $("kAlt").textContent = t.h !== undefined ? fmt(t.h, 1) + " м" : "—";
@@ -465,6 +490,9 @@ $("start").onclick = () => {
   const m = $("rmode").value;
   const mission = !(m === "goal_control" || m === "goal_shadow" || m === "fly");
   post("api/start", {goal_checkpoint:$("goal").value, ils_checkpoint: mission ? $("ils").value : "",
+    takeoff_checkpoint: (m === "takeoff") ? $("takeoff").value : "",
+    rwy_hdg: (m === "takeoff") ? $("rwyhdg").value : "",
+    rwy_elev: (m === "takeoff") ? $("rwyelev").value : "",
     mode:m, transport:$("transport").value, host:$("host").value, port:$("port").value,
     alt:$("alt").value, ias:$("ias").value,
     hdg: mission ? $("mhdg").value : $("hdg").value,

@@ -26,6 +26,7 @@ import torch
 from ..check import configure_fp32_eager
 from ..rl.benchmark import PIDILSPilot
 from ..rl.policy import ActorCriticNet
+from ..rl.takeoff_pilot import TakeoffPilot, TakeoffPilotConfig
 from ..sim.dynamics import DEG, I_E, I_H, I_N, I_PHI, I_PSI, I_THETA, I_U
 from ..sim.goal_env import GoalEnvConfig, build_goal_observation, wrap_pi
 from ..sim.ils_env import (
@@ -53,6 +54,7 @@ from .xplane import (
 
 
 class MissionPhase(str, Enum):
+    TAKEOFF = "TAKEOFF"
     CRUISE = "CRUISE"
     ILS_APPROACH = "ILS_APPROACH"
     FLARE = "FLARE"
@@ -148,18 +150,44 @@ class MissionPilot:
         ils_policy: Optional[ActorCriticNet],
         cfg: Optional[MissionConfig] = None,
         device: Optional[torch.device] = None,
+        takeoff_policy: Optional[ActorCriticNet] = None,
     ) -> None:
         self.cfg = cfg if cfg is not None else MissionConfig()
         self.dev = device or torch.device("cpu")
         self.goal_policy = goal_policy
         self.ils_policy = ils_policy
+        # Политика взлёта видит AGL и свой тангаж (см. `rl/takeoff_pilot.py`), поэтому
+        # включается только стоя на ВПП и отдаёт управление по высоте/набору.
+        self.takeoff = (TakeoffPilot(takeoff_policy,
+                                     TakeoffPilotConfig(rwy_heading_deg=self.cfg.rwy_heading_deg,
+                                                        rwy_elev_m=self.cfg.rwy_elev_m),
+                                     device=self.dev)
+                        if takeoff_policy is not None else None)
+        self.takeoff_engaged = False
         self.phase = MissionPhase.CRUISE
         self.blend_left = 0
         self.prev_cmd = [0.0, 0.0, 0.0, 0.0]
         self.go_around_count = 0
 
-    def update_phase(self, n_pos: float, e_pos: float, h: float, psi: float, phi: float, ias: float, on_ground: bool) -> MissionPhase:
+    def update_phase(self, n_pos: float, e_pos: float, h: float, psi: float, phi: float, ias: float,
+                     on_ground: bool, vz: float = 0.0) -> MissionPhase:
         c = self.cfg
+        # Взлёт отдельной фазой: пока она активна, критерии пробега/посадки не
+        # применяются (на ВПП `on_ground` всегда True иначе сразу ушли бы в ROLLOUT).
+        if self.takeoff is not None:
+            si_min = {"h": h, "ias": ias, "vz": vz, "phi": phi, "psi": psi,
+                      "theta": 0.0, "ctrl": [0.0, 0.0, 0.0, 0.0]}
+            if self.phase == MissionPhase.TAKEOFF:
+                if not self.takeoff.should_handoff(si_min):
+                    return self.phase
+                self.phase = MissionPhase.CRUISE
+                self.blend_left = c.blend_steps
+                return self.phase
+            if not self.takeoff_engaged and on_ground and self.takeoff.ready_to_engage(si_min):
+                self.takeoff_engaged = True
+                self.phase = MissionPhase.TAKEOFF
+                self.blend_left = c.blend_steps
+                return self.phase
         rwy_rad = c.rwy_heading_deg * DEG
         agl = h - c.rwy_elev_m
         dist_thr, _, gs_err, loc_dot, gs_dot = compute_ils_geometry_scalar(n_pos, e_pos, h, c.rwy_elev_m)
@@ -230,11 +258,14 @@ class MissionPilot:
         on_ground: bool,
         fallback_pid_act: Optional[List[float]] = None,
     ) -> Tuple[List[float], MissionPhase]:
-        phase = self.update_phase(n_pos, e_pos, float(si["h"]), float(si["psi"]), float(si["phi"]), float(si["ias"]), on_ground)
+        phase = self.update_phase(n_pos, e_pos, float(si["h"]), float(si["psi"]), float(si["phi"]),
+                                  float(si["ias"]), on_ground, vz=float(si.get("vz", 0.0)))
         c = self.cfg
         rwy_rad = c.rwy_heading_deg * DEG
 
-        if phase in (MissionPhase.CRUISE, MissionPhase.GO_AROUND):
+        if phase == MissionPhase.TAKEOFF and self.takeoff is not None:
+            raw_act = self.takeoff.action(si, si["ctrl"])
+        elif phase in (MissionPhase.CRUISE, MissionPhase.GO_AROUND):
             if phase == MissionPhase.GO_AROUND:
                 h_t, v_t, psi_t = c.rwy_elev_m + c.go_around_alt_m, 50.0, rwy_rad
             else:
@@ -378,6 +409,7 @@ def simulate_mission_trajectory(
 def run_xplane_mission(
     goal_ckpt: str,
     ils_ckpt: Optional[str],
+    takeoff_ckpt: Optional[str] = None,
     host: str = "127.0.0.1",
     port: int = 49000,
     local_port: int = 49005,
@@ -404,9 +436,11 @@ def run_xplane_mission(
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     goal_net = ActorCriticNet.from_checkpoint(goal_ckpt, dev)
     ils_net = ActorCriticNet.from_checkpoint(ils_ckpt, dev) if ils_ckpt else None
+    takeoff_net = ActorCriticNet.from_checkpoint(takeoff_ckpt, dev) if takeoff_ckpt else None
     client, channel_kind = make_udp_client(host, port, local_port, transport, xpc_port)
     client.subscribe(hz)
-    pilot = MissionPilot(goal_net, ils_net, MissionConfig(rwy_heading_deg=rwy_hdg_deg, rwy_elev_m=rwy_elev_m), device=dev)
+    pilot = MissionPilot(goal_net, ils_net, MissionConfig(rwy_heading_deg=rwy_hdg_deg, rwy_elev_m=rwy_elev_m),
+                         device=dev, takeoff_policy=takeoff_net)
 
     dt = 1.0 / max(1, hz)
     rwy_rad = rwy_hdg_deg * DEG
@@ -419,6 +453,9 @@ def run_xplane_mission(
     record_fp = open(record, "a", encoding="utf-8") if record else None
     channel = transport_label(channel_kind, host, port, local_port, xpc_port)
     print(f"[mission] X-Plane {channel} | shadow={shadow} | rwy=({rwy_n:.0f},{rwy_e:.0f}) hdg={rwy_hdg_deg:.0f}°", flush=True)
+    if takeoff_net is not None:
+        print("[mission] политика взлёта: включение на ВПП (|hdg-ось| <= 8 град, IAS <= 8 м/с), "
+              "передача маршрутной политике на 120 м AGL", flush=True)
     if not shadow:
         client.set_override(True)
     step = 0
@@ -446,9 +483,15 @@ def run_xplane_mission(
             e_pos = -dn * math.sin(rwy_rad) + de * math.cos(rwy_rad)
             on_ground = (si["h"] - rwy_elev_m) <= 0.6
 
-            reason = (check_safety_envelope(si, min_h=-5.0 if pilot.phase in
-                                             (MissionPhase.ILS_APPROACH, MissionPhase.FLARE, MissionPhase.ROLLOUT) else 50.0)
-                      if safety else None)
+            in_takeoff = pilot.phase == MissionPhase.TAKEOFF
+            reason = (check_safety_envelope(
+                si,
+                min_h=-5.0 if pilot.phase in (MissionPhase.TAKEOFF, MissionPhase.ILS_APPROACH,
+                                              MissionPhase.FLARE, MissionPhase.ROLLOUT) else 50.0,
+                # На разбеге IAS ещё ниже 30 м/с: стандартный порог «сваливания» здесь
+                # означал бы аварийный сброс override до отрыва.
+                min_ias=0.0 if in_takeoff else 30.0,
+            ) if safety else None)
             if reason and not shadow:
                 print(f"[mission] АВАРИЙНЫЙ СБРОС override: {reason}", flush=True)
                 client.set_override(False)
@@ -487,6 +530,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(prog="autopilot mission", description="Единый автопилот миссии (Маршрут Goal -> ILS -> Посадка и пробег).")
     ap.add_argument("--goal-checkpoint", default=None, help="Чекпоинт goal-политики (24 признака)")
     ap.add_argument("--ils-checkpoint", default=None, help="Чекпоинт ils-политики (28 признаков; если нет — резервный PID)")
+    ap.add_argument("--takeoff-checkpoint", default=None,
+                    help="Чекпоинт политики взлёта (24 признака); включает фазу TAKEOFF")
     ap.add_argument("--xplane", action="store_true", help="Подключиться к X-Plane 11 по UDP (иначе автономный прогон симулятора)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=49000)
@@ -500,6 +545,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--dist", type=float, default=4800.0)
     ap.add_argument("--lat", type=float, default=220.0)
     ap.add_argument("--hdg", type=float, default=-25.0)
+    ap.add_argument("--rwy-hdg", type=float, default=0.0, help="Курс ВПП, ° (взлёт и ось ILS)")
+    ap.add_argument("--rwy-elev", type=float, default=0.0, help="Высота ВПП, м MSL (AGL при взлёте)")
     ap.add_argument("--crosswind", type=float, default=5.0)
     ap.add_argument("--device", default=None)
     ap.add_argument("--elev-scale", type=float, default=1.00)
@@ -518,6 +565,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             raise ValueError("--goal-checkpoint is required with --xplane")
         run_xplane_mission(args.goal_checkpoint, args.ils_checkpoint, host=args.host, port=args.port,
                            local_port=args.local_port, hz=args.hz, shadow=not args.control, device=args.device,
+                           takeoff_ckpt=args.takeoff_checkpoint, rwy_hdg_deg=args.rwy_hdg,
+                           rwy_elev_m=args.rwy_elev,
                            transport=args.transport, xpc_port=args.xpc_port,
                            elev_scale=args.elev_scale, ail_scale=args.ail_scale, rud_scale=args.rud_scale,
                            smooth_tau=args.smooth_tau, smooth_rate=args.smooth_rate,

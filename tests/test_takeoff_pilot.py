@@ -1,0 +1,98 @@
+"""Тесты инференса политики взлёта: наблюдение, критерии включения/передачи, фаза миссии."""
+import math
+import unittest
+
+from tests._torch import HAVE_ARRAY, torch
+
+if HAVE_ARRAY:
+    from autopilot.bridge.mission import MissionConfig, MissionPhase, MissionPilot
+    from autopilot.rl.policy import ActorCriticNet
+    from autopilot.rl.takeoff_pilot import (TAKEOFF_OBS_DIM, TakeoffPilot, TakeoffPilotConfig,
+                                            build_takeoff_observation)
+
+
+def _si(**kw):
+    base = {"h": 50.0, "ias": 0.0, "vz": 0.0, "phi": 0.0, "theta": 0.0, "psi": 0.0,
+            "ctrl": [0.0, 0.0, 0.0, 0.0]}
+    base.update(kw)
+    return base
+
+
+@unittest.skipUnless(HAVE_ARRAY, "torch не установлен")
+class TakeoffObservationTests(unittest.TestCase):
+    def test_layout_matches_env(self):
+        cfg = TakeoffPilotConfig(rwy_heading_deg=90.0, rwy_elev_m=100.0, climb_alt_m=300.0)
+        si = _si(h=130.0, ias=40.0, vz=2.0, phi=0.1, theta=math.radians(7.0),
+                 psi=math.radians(85.0), ctrl=[0.2, -0.1, 0.05, 0.4])
+        obs = build_takeoff_observation(si, si["ctrl"], cfg)
+        self.assertEqual(tuple(obs.shape), (TAKEOFF_OBS_DIM,))
+        # высота — AGL относительно ВПП, цель 300 м
+        self.assertAlmostEqual(float(obs[0]), (30.0 - 300.0) / 200.0, places=5)
+        self.assertAlmostEqual(float(obs[2]), (40.0 - 42.0) / 10.0, places=5)
+        # тангаж в среде — pitch + gamma
+        gamma = math.atan2(2.0, 40.0)
+        self.assertAlmostEqual(float(obs[5]), math.radians(7.0) + gamma, places=5)
+        # p, q, r, beta в среде взлёта не моделируются
+        self.assertEqual([float(obs[i]) for i in (6, 7, 8, 9)], [0.0, 0.0, 0.0, 0.0])
+        # курс: psi 85°, ось ВПП 90° -> ошибка +5°
+        self.assertAlmostEqual(float(obs[10]), math.sin(math.radians(5.0)), places=5)
+        # положение приводов — как передали
+        for i, want in zip((20, 21, 22, 23), (0.2, -0.1, 0.05, 0.4)):
+            self.assertAlmostEqual(float(obs[i]), want, places=5)
+
+
+@unittest.skipUnless(HAVE_ARRAY, "torch не установлен")
+class TakeoffPilotTests(unittest.TestCase):
+    def setUp(self):
+        net = ActorCriticNet(obs_dim=TAKEOFF_OBS_DIM, act_dim=4, hidden=(8,))
+        self.cfg = TakeoffPilotConfig(rwy_heading_deg=0.0, rwy_elev_m=50.0, handoff_agl_m=120.0)
+        self.pilot = TakeoffPilot(net, self.cfg, device=torch.device("cpu"))
+        self.net = net
+
+    def test_engage_only_on_runway_centerline(self):
+        self.assertTrue(self.pilot.ready_to_engage(_si()))
+        self.assertFalse(self.pilot.ready_to_engage(_si(psi=math.radians(20.0))))
+        self.assertFalse(self.pilot.ready_to_engage(_si(ias=12.0)))
+        self.assertFalse(self.pilot.ready_to_engage(_si(h=80.0)))     # уже в воздухе
+
+    def test_handoff_needs_altitude_climb_and_wings(self):
+        air = _si(h=50.0 + 130.0, ias=40.0, vz=1.0)
+        self.assertTrue(self.pilot.should_handoff(air))
+        self.assertFalse(self.pilot.should_handoff({**air, "h": 50.0 + 50.0}))
+        self.assertFalse(self.pilot.should_handoff({**air, "vz": -0.5}))
+        self.assertFalse(self.pilot.should_handoff({**air, "phi": math.radians(20.0)}))
+
+    def test_action_shape_and_range(self):
+        act = self.pilot.action(_si())
+        self.assertEqual(len(act), 4)
+        self.assertTrue(all(abs(x) <= 1.0 for x in act))
+
+
+@unittest.skipUnless(HAVE_ARRAY, "torch не установлен")
+class MissionTakeoffPhaseTests(unittest.TestCase):
+    def setUp(self):
+        net = ActorCriticNet(obs_dim=TAKEOFF_OBS_DIM, act_dim=4, hidden=(8,))
+        cfg = MissionConfig(rwy_heading_deg=0.0, rwy_elev_m=50.0)
+        self.pilot = MissionPilot(None, None, cfg, device=torch.device("cpu"), takeoff_policy=net)
+        self.si = _si(h=50.0)
+        self.cfg = cfg
+
+    def test_phase_takeoff_then_cruise(self):
+        phase = self.pilot.update_phase(0.0, 0.0, 50.0, 0.0, 0.0, 0.0, True, vz=0.0)
+        self.assertEqual(phase, MissionPhase.TAKEOFF)
+        # на разбеге пробег/посадка не включаются даже при on_ground
+        phase = self.pilot.update_phase(0.0, 0.0, 50.0, 0.0, 0.0, 20.0, True, vz=0.0)
+        self.assertEqual(phase, MissionPhase.TAKEOFF)
+        # набор 120 м AGL с положительной vz -> передача маршрутной политике
+        phase = self.pilot.update_phase(0.0, 0.0, 50.0 + 130.0, 0.0, 0.0, 40.0, False, vz=1.0)
+        self.assertEqual(phase, MissionPhase.CRUISE)
+
+    def test_step_command_uses_takeoff_action(self):
+        cmd, phase = self.pilot.step_command(self.si, 0.0, 0.0, True)
+        self.assertEqual(phase, MissionPhase.TAKEOFF)
+        self.assertEqual(len(cmd), 4)
+        self.assertTrue(all(abs(x) <= 1.0 for x in cmd))
+
+
+if __name__ == "__main__":
+    unittest.main()
