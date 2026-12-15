@@ -23,7 +23,9 @@ from .flight_env import _VectorEnvBase
 
 TAKEOFF_NUM_STAGES: int = 5
 TAKEOFF_STAGES = (
-    ("Lineup & roll", "Разбег по осевой линии, плавный газ, удержание курса ВПП."),
+    #: Этап 1 засчитывает отрыв и набор 20 м (см. `stage_alt` в `step`), поэтому
+    #: «roll» в названии — только первая половина навыка.
+    ("Lineup, roll & liftoff", "Разбег по осевой, подъём передней стойки на Vr, отрыв, набор 20 м."),
     ("Rotation", "Подъём передней стойки на Vr, отрыв при достижении скорости."),
     ("Initial climb", "Набор 50 м над ВПП, уборка крена, стабилизация IAS."),
     ("Climb to pattern", "Набор высоты круга 300 м без просадки скорости."),
@@ -36,7 +38,14 @@ class TakeoffEnvConfig:
     num_envs: int = 256
     device: Optional[str] = None
     dt: float = 0.04                  # 25 Гц, как у политики
-    max_episode_steps: int = 1200     # 48 с
+    #: Верхний предел эпизода (160 с). Фактический лимит задаётся по этапу
+    #: (`stage_episode_steps`): 48 с не хватало даже на s3, а s4-s5 (300 м) при таком
+    #: лимите были физически недостижимы (после разбега остаётся 33 с = 132 м).
+    max_episode_steps: int = 4000
+    #: Лимит шагов по этапам curriculum: разбег/отрыв ~20 с, s3 (120 м) ~80 с,
+    #: s4-s5 (300 м при цели набора 2 м/с) ~150 с. При общем лимите 48 с авто-переход
+    #: на s4 не мог сработать ни при какой политике.
+    stage_episode_steps: Tuple[int, ...] = (1200, 1200, 2400, 4000, 4000)
     stage: int = 1
     mix_current: float = 0.7
     runway_length_m: float = 1500.0
@@ -79,6 +88,33 @@ class TakeoffEnvConfig:
     #: И за недобор скорости: без него политика набирала 200 м на 34 м/с (spd_err 7.7
     #: при допуске 6), потому что высота в потенциале в 20 раз дороже скорости.
     w_speed_lo: float = 0.1
+    # --- Воздух (после отрыва) ------------------------------------------------------
+    #: Штраф за крен в воздухе. Замер `scripts/diag_takeoff.py` на `takeoff_v1` (503M
+    #: шагов): политика отрывается только с принудительным +0.5 elevator, и через 3 с
+    #: крен 20 град, через 5 с — 46 град, высота 1.6 м, снижение -0.9 м/с, терминация по
+    #: крену. До этого отрыв заканчивался аварией (-500), поэтому политика выучила «не
+    #: отрываться»: на разбеге elevator -0.66, eval s1 = 0.00 на 500M шагов.
+    w_bank_air: float = 2.0
+    #: Выдерживание вертикальной скорости набора (цель `vz_target_air`). Нейтральный руль
+    #: в этой модели даёт питч-таргет 0.06 рад и (pitch-0.08)*IAS*0.35 < 0, то есть
+    #: «ничего не делать» в воздухе означает снижение и аварию.
+    w_vz_air: float = 0.5
+    vz_target_air: float = 2.0
+    #: Цель набора по этапам. С единой целью 2 м/с s4 не укладывался в лимит эпизода:
+    #: идеальный пилот доходил до 290 м на 157.4 с из 160 (замер
+    #: `scripts/diag_takeoff.py --mode scripted --stage 4`), а обученная политика не
+    #: добирала 20 м (eval s4 alt_err = 20.1). Для 300 м нужен набор ~3 м/с.
+    stage_vz_target: Tuple[float, ...] = (2.0, 2.0, 2.5, 3.0, 3.0)
+    #: Потолок ошибки крена в штрафе (рад): 90 град не должны стоить -6 за шаг.
+    cap_bank_air: float = 0.8
+    #: Стоимость «руля от себя» в окне подъёма передней стойки. На земле тангаж зажат в
+    #: [0, 0.22], поэтому отрицательный elevator ничего не менял и не имел ни одного
+    #: градиента: политика уехала в -0.66, а шум исследования почти не выводил её в плюс
+    #: (для отрыва нужно 8 шагов подряд с elevator > 0.07).
+    w_nose_down: float = 0.1
+    #: Логировать компоненты награды: без этого в metrics.jsonl `reward_terms` пустой и
+    #: совет из docs/NEXT_SESSION_RU.md «смотреть газ/тангаж» выполнить нельзя.
+    log_reward_terms: bool = True
     seed: Optional[int] = None
 
 
@@ -109,6 +145,8 @@ class TakeoffFlightEnv(_VectorEnvBase):
         self.crosswind = torch.zeros(n, device=dev, dtype=f32)
         self.step_count = torch.zeros(n, device=dev, dtype=torch.long)
         self.prev_action = torch.zeros(n, ACT_DIM, device=dev, dtype=f32)
+        self._stage_steps = torch.tensor(self.cfg.stage_episode_steps, device=dev, dtype=torch.long)
+        self._stage_vz = torch.tensor(self.cfg.stage_vz_target, device=dev, dtype=f32)
         self.crash = torch.zeros(n, device=dev, dtype=torch.bool)
         self.success = torch.zeros(n, device=dev, dtype=torch.bool)
         self.ep_return = torch.zeros(n, device=dev, dtype=f32)
@@ -224,24 +262,43 @@ class TakeoffFlightEnv(_VectorEnvBase):
         # успешный взлёт (замер: политика держала газ ~0.1 и 9 м/с на eval).
         phi = c.w_progress * self.speed + c.w_climb * self.alt
         hdg_err = wrap_pi(self.heading - float(c.runway_heading_deg) * DEG)
-        reward = ((phi - self.phi)
-                  - c.w_centerline * (self.lateral / c.runway_width_m) ** 2
-                  - c.w_heading * (1.0 - torch.cos(hdg_err))
-                  - c.w_speed_hi * (self.speed - (c.target_ias_ms + c.tol_ias_ms)).clamp_min(0.0)
-                  - c.w_speed_lo * ((c.target_ias_ms - c.tol_ias_ms) - self.speed).clamp_min(0.0)
-                  + c.w_rotation * torch.where(self.speed > 0.8 * c.v_rotate_ms, self.pitch, torch.zeros_like(self.pitch))
-                  - c.w_smooth * (d_act * d_act).sum(-1)
-                  - c.w_no_rotate * (ground & (self.speed > c.v_rotate_ms)).to(torch.float32)
-                  - c.w_timeout * ((self.step_count + 1 >= c.max_episode_steps) & ground).to(torch.float32))
+        air_f = (~ground).to(torch.float32)
+        # Воздух: единственные члены, которые учат держать крылья и набор. Без них отрыв
+        # гарантированно заканчивался аварией (-500), и «катиться по полосе» было выгоднее
+        # любого риска (замер: eval s1 = 0.00 на 500M шагов, elevator -0.66 на разбеге).
+        bank = self.roll.clamp(-c.cap_bank_air, c.cap_bank_air)
+        vz_t = self._stage_vz[(self.stage_id - 1).clamp(0, self._stage_vz.numel() - 1)]
+        vz_err = (self.vz - vz_t).clamp(-3.0, 3.0)
+        rot_gate = ground & (self.speed > 0.8 * c.v_rotate_ms)
+        limit = self._stage_steps[(self.stage_id - 1).clamp(0, self._stage_steps.numel() - 1)]
+        terms = {
+            "progress": phi - self.phi,
+            "centerline": -c.w_centerline * (self.lateral / c.runway_width_m) ** 2,
+            "heading": -c.w_heading * (1.0 - torch.cos(hdg_err)),
+            "speed_hi": -c.w_speed_hi * (self.speed - (c.target_ias_ms + c.tol_ias_ms)).clamp_min(0.0),
+            "speed_lo": -c.w_speed_lo * ((c.target_ias_ms - c.tol_ias_ms) - self.speed).clamp_min(0.0),
+            "rotation": c.w_rotation * torch.where(rot_gate, self.pitch, torch.zeros_like(self.pitch)),
+            "bank_air": -c.w_bank_air * air_f * bank * bank,
+            "vz_air": -c.w_vz_air * air_f * vz_err * vz_err,
+            "nose_down": -c.w_nose_down * rot_gate.to(torch.float32) * (-a[:, 0]).clamp_min(0.0),
+            "smooth": -c.w_smooth * (d_act * d_act).sum(-1),
+            "no_rotate": -c.w_no_rotate * (ground & (self.speed > c.v_rotate_ms)).to(torch.float32),
+            "timeout": -c.w_timeout * ((self.step_count + 1 >= limit) & ground).to(torch.float32),
+        }
+        reward = (terms["progress"] + terms["centerline"] + terms["heading"] + terms["speed_hi"]
+                  + terms["speed_lo"] + terms["rotation"] + terms["bank_air"] + terms["vz_air"]
+                  + terms["nose_down"] + terms["smooth"] + terms["no_rotate"] + terms["timeout"])
         self.phi.copy_(phi)
         self.prev_action.copy_(a)
         self.step_count += 1
-        truncated = self.step_count >= c.max_episode_steps
+        truncated = self.step_count >= limit
         terminated = self.crash | self.success
         done = terminated | truncated
-        reward = reward + torch.where(self.success, torch.full_like(reward, c.w_success),
-                                      torch.where(self.crash, torch.full_like(reward, c.w_crash),
-                                                  torch.zeros_like(reward)))
+        terminal = torch.where(self.success, torch.full_like(reward, c.w_success),
+                               torch.where(self.crash, torch.full_like(reward, c.w_crash),
+                                           torch.zeros_like(reward)))
+        terms["terminal"] = terminal
+        reward = reward + terminal
         self.ep_return += reward
         final_obs = self._observation()
         final_alt_err = (self.alt - c.climb_alt_m).abs()
@@ -250,8 +307,13 @@ class TakeoffFlightEnv(_VectorEnvBase):
         ids = torch.nonzero(done, as_tuple=False).squeeze(-1)
         ep_return = self.ep_return.clone()
         ep_len = self.step_count.clone()
+        # Тренер (`ppo.py`) складывает компоненты в буфер [K] через torch.stack, то есть
+        # ждёт 0-мерные тензоры: усредняем по средам одним stack+mean, а не 13 редукций.
+        reward_terms = (dict(zip(terms.keys(), torch.stack(tuple(terms.values())).mean(-1).unbind(0)))
+                        if c.log_reward_terms else {})
         info = {"done": done, "time_limit": truncated.clone(), "terminated": terminated,
                 "final_observation": final_obs.clone(),
+                "reward_terms": reward_terms,
                 "success": self.success.clone(), "stage": self.stage_id.clone(),
                 "episode_return": ep_return.clone(),
                 "final_alt_err_m": final_alt_err,
