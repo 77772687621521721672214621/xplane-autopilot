@@ -288,13 +288,14 @@ pre{margin:0;white-space:pre-wrap;font-size:11.5px;max-height:240px;overflow:aut
   <select id="rmode" onchange="syncMode()">
    <option value="goal_control" selected>X-Plane: полёт (Высота / Скорость / Курс)</option>
    <option value="goal_shadow">X-Plane: полёт (shadow, без управления)</option>
+   <option value="takeoff">X-Plane: взлёт с ВПП + миссия</option>
    <option value="fly">Встроенный симулятор: полёт</option>
    <option value="sim">Симулятор: полная миссия (без X-Plane)</option>
    <option value="mission">Симулятор: Mission + ILS</option>
    <option value="shadow">X-Plane: миссия (shadow, только чтение)</option>
    <option value="control">X-Plane: миссия (управление)</option>
-   <option value="takeoff">X-Plane: взлёт с ВПП + миссия</option>
   </select>
+  <div id="modeHint" style="margin:6px 0 2px;color:var(--mu);line-height:1.35"></div>
   <label>Модель маршрута (Goal)</label><select id="goal"></select>
   <div id="ilsWrap" style="display:none">
    <label>Модель посадки (ILS)</label><select id="ils"></select>
@@ -404,6 +405,17 @@ function syncMode(){
   $("toWrap").style.display = (m === "takeoff") ? "block" : "none";
   $("ilsParams").style.display = mission ? "block" : "none";
   $("xpWrap").style.display = (m === "sim" || m === "mission" || m === "fly") ? "none" : "block";
+  const hints = {
+    goal_control: "Только модель Goal: полёт по задатчикам ALT / IAS / HDG. ILS и взлёт в этом режиме не используются.",
+    goal_shadow: "Только модель Goal, без управления (расчёт команд). ILS и взлёт не используются.",
+    takeoff: "Взлёт (Takeoff) с полосы -> 120 м AGL -> маршрут (Goal) -> ILS (посадка). Нужны все три модели и курс/высота ВПП.",
+    fly: "Встроенный симулятор: только модель Goal.",
+    sim: "Встроенный симулятор миссии: Goal + ILS. Взлёта здесь нет (он только в X-Plane).",
+    mission: "Встроенный симулятор Mission + ILS: нужны Goal и ILS.",
+    shadow: "X-Plane, миссия без управления: Goal + ILS.",
+    control: "X-Plane, миссия: Goal + ILS. Чтобы начать со взлёта, выбери режим «взлёт с ВПП» выше."
+  };
+  $("modeHint").textContent = hints[m] || "";
   const mcp = $("mcpCard"); if(mcp) mcp.style.display = (isGoal || isFly) ? "block" : "none";
 }
 function randTargets(){
