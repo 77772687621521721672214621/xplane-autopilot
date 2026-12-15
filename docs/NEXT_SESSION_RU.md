@@ -42,15 +42,33 @@
 
 `python -m autopilot test` → 122 OK (1 skip).
 
+Боевой прогон `takeoff_v2` (systemd `autopilot-train.service`, 32k сред, старт 18:13):
+
+```
+[eval] step  83,886,080 score 1.000 | s1:1.00                      # v1: s1=0.00 на 1.2 млрд
+[eval] step 251,658,240 score 1.000 | s1:1.00 s2:1.00
+[eval] step 293,601,280 score 1.000 | s1:1.00 s2:1.00 s3:1.00
+[eval] step 335,544,320 score 1.000 | ... s4:1.00
+[eval] step 377,487,360 score 1.000 | s1:1.00 s2:1.00 s3:1.00 s4:1.00 s5:1.00
+```
+
+`best.pt` на 64 средах по этапам: success 1.00 везде (s1/s2 — 17.5 с до 20 м, s3 — 51.6 с
+до 110 м, s4/s5 — 120.8 с до 290 м). Чекпоинты: `runs/takeoff_v2/checkpoints/
+{best,stage_1..4_done}.pt`; копии на ноуте — `~/xplane-models/takeoff_s5_best.pt` и
+`takeoff_s4_done.pt` (sha256 в `.sha256`).
+
+Известное: на этапе 2 policy сидел на границе допуска по курсу — четыре eval-а дали
+`s1:0.00` (hdg 20 град при допуске 15), затем сам восстановился (`best.pt` держит 4.2).
+При обучении s5 стоит следить за `hdg_err` в eval; если снова уползёт к 20 град —
+поднимать `w_heading` 2.0 -> 4.0 следующим прогоном, а не крутить lr.
+
 Дальше:
 
-1. Остановить `takeoff_v1` (отработал, s1 = 0 на 1.2 млрд шагов) и запустить чистый
-   `takeoff_v2` теми же флагами, что v1: `lr 1e-4 --no-adapt-lr --target-kl 0.01
-   --gamma 0.9997 --entropy-mode mc --ent-coef 0.01 --mix-current 0.5 --separate-vf
-   --preset p100_speed --num-envs 32768 --num-steps 32 --eval-interval 40`.
-2. Вернуть `ils_s5_crosswind` (`w_cross=2.5` уже в `control.jsonl`): цель s5 >= 0.3 при
-   s1 >= 0.9.
-3. После обучения вернуть `tol_hdg_deg 8` и перезамерить s4.
+1. Вернуть `ils_s5_crosswind` (`w_cross=2.5` уже в `control.jsonl`): цель s5 >= 0.3 при
+   s1 >= 0.9. `takeoff_v2` продолжает крутиться на s5 и GPU занимает.
+2. После обучения вернуть `tol_hdg_deg 8` и перезамерить s4.
+3. Собрать полный профиль миссии: взлёт (`best.pt` takeoff) -> goal (`goal_best_07156.pt`)
+   -> ILS/посадка (`ils_landing_s4_best.pt`), затем прогонять в X-Plane.
 
 **Синхронизация ноута:** правки сделаны на сервере. `scripts/sync_server.sh` тянет
 локальное → сервер и затрёт их, поэтому сначала забрать с сервера
