@@ -67,6 +67,18 @@ class TakeoffPilotTests(unittest.TestCase):
         self.assertEqual(len(act), 4)
         self.assertTrue(all(abs(x) <= 1.0 for x in act))
 
+    def test_agl_sensor_used_for_engage_and_handoff(self):
+        # С y_agl X-Plane на земле ЦТ ~1.2 м над полосой: включаться всё равно надо
+        self.assertTrue(self.pilot.ready_to_engage(_si(h=200.0, agl=1.2)))
+        self.assertFalse(self.pilot.ready_to_engage(_si(h=200.0, agl=30.0)))
+        # Передача маршрутной политике — по AGL датчика, а не по MSL - высота ВПП
+        air = _si(h=200.0, agl=130.0, ias=40.0, vz=1.0)
+        self.assertTrue(self.pilot.should_handoff(air))
+        self.assertFalse(self.pilot.should_handoff({**air, "agl": 50.0}))
+        # Наблюдение тоже берёт AGL датчика (высота над ВПП -> ошибка к цели 300 м)
+        obs = build_takeoff_observation(_si(h=200.0, agl=30.0, ias=40.0), _si()["ctrl"], self.cfg)
+        self.assertAlmostEqual(float(obs[0]), (30.0 - 300.0) / 200.0, places=5)
+
 
 @unittest.skipUnless(HAVE_ARRAY, "torch не установлен")
 class MissionTakeoffPhaseTests(unittest.TestCase):
@@ -92,6 +104,17 @@ class MissionTakeoffPhaseTests(unittest.TestCase):
         self.assertEqual(phase, MissionPhase.TAKEOFF)
         self.assertEqual(len(cmd), 4)
         self.assertTrue(all(abs(x) <= 1.0 for x in cmd))
+
+    def test_takeoff_assist_holds_axis_and_is_bounded(self):
+        self.pilot.cfg.takeoff_assist = True
+        # Курс 276° при оси 270° -> руль вправо (положительный), но не больше assist_max
+        out = self.pilot._assist_takeoff([0.0, 0.0, 0.0, 0.0], _si(psi=math.radians(276.0)))
+        self.assertGreater(out[2], 0.0)
+        self.assertLessEqual(abs(out[2]), self.pilot.cfg.assist_max + 1e-6)
+        # Крен 10° -> элерон против крена
+        out = self.pilot._assist_takeoff([0.0, 0.0, 0.0, 0.0], _si(phi=math.radians(10.0)))
+        self.assertLess(out[1], 0.0)
+        self.assertLessEqual(abs(out[1]), self.pilot.cfg.assist_max + 1e-6)
 
 
 if __name__ == "__main__":

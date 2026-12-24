@@ -1,0 +1,71 @@
+"""Тесты интегрального триммера точности (bridge/trim.py)."""
+import math
+import unittest
+
+from autopilot.bridge.trim import PrecisionTrim, PrecisionTrimConfig
+
+
+class PrecisionTrimTests(unittest.TestCase):
+    def test_zero_error_gives_zero_and_reset_clears(self):
+        trim = PrecisionTrim()
+        for _ in range(500):
+            d_elev, d_ail = trim.update(0.0, 0.0)
+        self.assertEqual((d_elev, d_ail), (0.0, 0.0))
+        trim.update(0.1, 10.0)
+        self.assertNotEqual(trim.i_hdg, 0.0)
+        trim.reset()
+        self.assertEqual((trim.i_hdg, trim.i_alt), (0.0, 0.0))
+
+    def test_signs_follow_action_conventions(self):
+        # Курс меньше цели -> надо довернуть вправо -> положительный элерон
+        d_elev, d_ail = PrecisionTrim().update(math.radians(5.0), 0.0)
+        self.assertGreater(d_ail, 0.0)
+        self.assertEqual(d_elev, 0.0)
+        # Высота ниже цели -> надо набрать -> положительный РВ (на себя)
+        d_elev, d_ail = PrecisionTrim().update(0.0, 8.0)
+        self.assertGreater(d_elev, 0.0)
+        self.assertEqual(d_ail, 0.0)
+        # Ошибки обратного знака -> обратные добавки
+        d_elev, d_ail = PrecisionTrim().update(-math.radians(5.0), -8.0)
+        self.assertLess(d_ail, 0.0)
+        self.assertLess(d_elev, 0.0)
+
+    def test_output_is_bounded_and_apply_clamps_action(self):
+        trim = PrecisionTrim(PrecisionTrimConfig(max_hdg=0.12, max_alt=0.10))
+        for _ in range(5000):
+            d_elev, d_ail = trim.update(math.radians(40.0), 200.0)
+        self.assertLessEqual(abs(d_ail), 0.12 + 1e-9)
+        self.assertLessEqual(abs(d_elev), 0.10 + 1e-9)
+        act = trim.apply([0.95, -0.95, 0.0, 0.5], math.radians(40.0), 200.0)
+        self.assertLessEqual(act[0], 1.0)
+        self.assertGreaterEqual(act[1], -1.0)
+        self.assertEqual(act[2], 0.0)
+        self.assertEqual(act[3], 0.5)
+
+    def test_closed_loop_removes_steady_state_offset(self):
+        """Политика с постоянным смещением: без трима ошибка остаётся, с тримом -> ~0."""
+        dt = 0.04
+
+        def run(use_trim: bool, steps: int = 4000) -> float:
+            trim = PrecisionTrim(PrecisionTrimConfig(dt=dt))
+            psi_t = math.radians(90.0)
+            psi = psi_t - math.radians(3.0)          # стартуем с ошибкой 3°
+            for _ in range(steps):
+                err = (psi_t - psi + math.pi) % (2.0 * math.pi) - math.pi
+                # «политика»: пропорциональный контур с постоянным смещением -0.05
+                ail = max(-1.0, min(1.0, 2.0 * err - 0.05))
+                if use_trim:
+                    _, d_ail = trim.update(err, 0.0, dt)
+                    ail = max(-1.0, min(1.0, ail + d_ail))
+                psi += dt * 0.8 * ail                # простая модель: psi_dot ~ k * элерон
+            return abs((psi_t - psi + math.pi) % (2.0 * math.pi) - math.pi)
+
+        no_trim = run(False)
+        with_trim = run(True)
+        self.assertGreater(no_trim, math.radians(1.0))      # смещение остаётся
+        self.assertLess(with_trim, math.radians(0.2))       # трим его убирает
+        self.assertLess(with_trim, no_trim / 5.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

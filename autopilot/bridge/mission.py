@@ -27,6 +27,7 @@ from ..check import configure_fp32_eager
 from ..rl.benchmark import PIDILSPilot
 from ..rl.policy import ActorCriticNet
 from ..rl.takeoff_pilot import TakeoffPilot, TakeoffPilotConfig
+from .trim import PrecisionTrim, PrecisionTrimConfig
 from ..sim.dynamics import DEG, I_E, I_H, I_N, I_PHI, I_PSI, I_THETA, I_U
 from ..sim.goal_env import GoalEnvConfig, build_goal_observation, wrap_pi
 from ..sim.ils_env import (
@@ -78,6 +79,22 @@ class MissionConfig:
     touchdown_ias_ms: float = 36.0
     go_around_alt_m: float = 280.0
     enable_go_around: bool = True
+    #: Страховочный слой поверх обученной политики взлёта: обученная сеть стартовала
+    #: всегда по оси (|hdg| <= 8°, боковое смещение < 0.3 м), а в живом симуляторе полоса,
+    #: ветер и точка старта дают снос. Добавка ограничена `assist_max`, поэтому поведение
+    #: политики она не подменяет, а только удерживает ось и крылья.
+    takeoff_assist: bool = True
+    assist_rud_gain: float = 1.2
+    assist_ail_gain: float = 1.0
+    assist_max: float = 0.35
+    #: Интегральная доводка курса/высоты (см. `bridge/trim.py`): политика маршрута
+    #: останавливается внутри допуска обучения (|ΔH| 6..10 м, |Δкурс| 2..4°), и на
+    #: приборе это выглядит как «не доворачивает до заданного курса».
+    precision_trim: bool = True
+    trim_hdg_ki: float = 0.20
+    trim_alt_ki: float = 0.0015
+    trim_max: float = 0.12
+    trim_dt: float = 0.04
 
 
 def compute_ils_geometry_scalar(n_pos: float, e_pos: float, h: float, rwy_elev: float = 0.0) -> Tuple[float, float, float, float, float]:
@@ -93,6 +110,31 @@ def compute_ils_geometry_scalar(n_pos: float, e_pos: float, h: float, rwy_elev: 
     return dist_thr, h_gs, gs_err, loc_dot, gs_dot
 
 
+def _agl(si: Dict[str, Any], rwy_elev_m: float) -> float:
+    """Высота над землёй: из X-Plane (`y_agl`) если датчик есть, иначе MSL минус ВПП."""
+    if "agl" in si:
+        return float(si["agl"])
+    return float(si["h"]) - float(rwy_elev_m)
+
+
+def safety_limits(phase: MissionPhase, on_ground: bool
+                  ) -> Tuple[Optional[float], Optional[float]]:
+    """Пороги аварийного конверта (min_h, min_ias) для фазы.
+
+    На земле проверки «малая высота» и «сваливание» неприменимы: IAS на стоянке ~0 и
+    при ветре бывает отрицательным (в Балаnдино было -10.8 м/с), а высота равна высоте
+    аэродрома. Раньше конверт срабатывал сразу после «Старта» на ВПП
+    («near stall IAS -10.8 m/s») и выключал override до начала разбега.
+    """
+    if on_ground:
+        return None, None
+    if phase == MissionPhase.TAKEOFF:
+        return None, 12.0
+    if phase in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE, MissionPhase.ROLLOUT, MissionPhase.LANDED):
+        return -5.0, 30.0
+    return 50.0, 30.0
+
+
 def build_ils_obs_scalar(
     si: Dict[str, Any],
     n_pos: float,
@@ -105,7 +147,7 @@ def build_ils_obs_scalar(
     dev: torch.device,
 ) -> torch.Tensor:
     """Собирает 28-мерный вектор наблюдения для ILS-политики из словаря СИ-телеметрии."""
-    agl = max(0.0, float(si["h"]) - rwy_elev_m)
+    agl = max(0.0, _agl(si, rwy_elev_m))
     dist_tdz = TDZ_N_M - n_pos
     _, _, gs_err, loc_dot, gs_dot = compute_ils_geometry_scalar(n_pos, e_pos, float(si["h"]), rwy_elev_m)
     hdg_err = ((rwy_hdg_rad - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
@@ -165,32 +207,39 @@ class MissionPilot:
                                      device=self.dev)
                         if takeoff_policy is not None else None)
         self.takeoff_engaged = False
+        self.trim = PrecisionTrim(PrecisionTrimConfig(ki_hdg=self.cfg.trim_hdg_ki,
+                                                      ki_alt=self.cfg.trim_alt_ki,
+                                                      max_hdg=self.cfg.trim_max,
+                                                      max_alt=self.cfg.trim_max,
+                                                      dt=self.cfg.trim_dt))
         self.phase = MissionPhase.CRUISE
         self.blend_left = 0
         self.prev_cmd = [0.0, 0.0, 0.0, 0.0]
         self.go_around_count = 0
 
     def update_phase(self, n_pos: float, e_pos: float, h: float, psi: float, phi: float, ias: float,
-                     on_ground: bool, vz: float = 0.0) -> MissionPhase:
+                     on_ground: bool, vz: float = 0.0, agl: Optional[float] = None) -> MissionPhase:
         c = self.cfg
+        agl = (h - c.rwy_elev_m) if agl is None else float(agl)
         # Взлёт отдельной фазой: пока она активна, критерии пробега/посадки не
         # применяются (на ВПП `on_ground` всегда True иначе сразу ушли бы в ROLLOUT).
         if self.takeoff is not None:
             si_min = {"h": h, "ias": ias, "vz": vz, "phi": phi, "psi": psi,
                       "theta": 0.0, "ctrl": [0.0, 0.0, 0.0, 0.0]}
             if self.phase == MissionPhase.TAKEOFF:
-                if not self.takeoff.should_handoff(si_min):
+                if not self.takeoff.should_handoff(si_min, agl=agl):
                     return self.phase
                 self.phase = MissionPhase.CRUISE
                 self.blend_left = c.blend_steps
+                self.trim.reset()
                 return self.phase
-            if not self.takeoff_engaged and on_ground and self.takeoff.ready_to_engage(si_min):
+            if (not self.takeoff_engaged and on_ground
+                    and self.takeoff.ready_to_engage(si_min, agl=agl)):
                 self.takeoff_engaged = True
                 self.phase = MissionPhase.TAKEOFF
                 self.blend_left = c.blend_steps
                 return self.phase
         rwy_rad = c.rwy_heading_deg * DEG
-        agl = h - c.rwy_elev_m
         dist_thr, _, gs_err, loc_dot, gs_dot = compute_ils_geometry_scalar(n_pos, e_pos, h, c.rwy_elev_m)
         hdg_err_deg = abs((((rwy_rad - psi + math.pi) % (2.0 * math.pi)) - math.pi) / DEG)
 
@@ -251,6 +300,21 @@ class MissionPilot:
             act[3] = max(-1.0, min(1.0, act[3] - kp * (float(si["ias"]) - float(v_t))))
         return act
 
+    def _assist_takeoff(self, act: List[float], si: Dict[str, Any]) -> List[float]:
+        """Ограниченная PD-доводка поверх политики: удержание оси ВПП и крыльев.
+
+        Не переучивает модель и не меняет её команду больше чем на `assist_max` —
+        это «страховочный пилот», который гасит снос и раскачку на разбеге.
+        """
+        c = self.cfg
+        limit = abs(float(c.assist_max))
+        hdg_err = ((float(c.rwy_heading_deg) * DEG - float(si["psi"]) + math.pi)
+                   % (2.0 * math.pi)) - math.pi
+        out = list(act)
+        out[2] = max(-1.0, min(1.0, out[2] + max(-limit, min(limit, c.assist_rud_gain * hdg_err))))
+        out[1] = max(-1.0, min(1.0, out[1] + max(-limit, min(limit, -c.assist_ail_gain * float(si["phi"])))))
+        return out
+
     def step_command(
         self,
         si: Dict[str, Any],
@@ -259,13 +323,17 @@ class MissionPilot:
         on_ground: bool,
         fallback_pid_act: Optional[List[float]] = None,
     ) -> Tuple[List[float], MissionPhase]:
-        phase = self.update_phase(n_pos, e_pos, float(si["h"]), float(si["psi"]), float(si["phi"]),
-                                  float(si["ias"]), on_ground, vz=float(si.get("vz", 0.0)))
         c = self.cfg
+        agl = _agl(si, c.rwy_elev_m)
+        phase = self.update_phase(n_pos, e_pos, float(si["h"]), float(si["psi"]), float(si["phi"]),
+                                  float(si["ias"]), on_ground, vz=float(si.get("vz", 0.0)), agl=agl)
         rwy_rad = c.rwy_heading_deg * DEG
 
         if phase == MissionPhase.TAKEOFF and self.takeoff is not None:
             raw_act = self.takeoff.action(si, si["ctrl"])
+            if c.takeoff_assist:
+                raw_act = self._assist_takeoff(raw_act, si)
+            self.trim.reset()
         elif phase in (MissionPhase.CRUISE, MissionPhase.GO_AROUND):
             if phase == MissionPhase.GO_AROUND:
                 h_t, v_t, psi_t = c.rwy_elev_m + c.go_around_alt_m, 50.0, rwy_rad
@@ -276,12 +344,19 @@ class MissionPilot:
                 h_t = c.rwy_elev_m + max(150.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN))
                 v_t = c.cruise_ias_ms
             raw_act = self._goal_action(si, h_t, v_t, psi_t)
+            if c.precision_trim:
+                # Убираем постоянное смещение политики (|ΔH| 6..10 м, |Δкурс| 2..4°).
+                hdg_err = ((psi_t - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
+                raw_act = self.trim.apply(raw_act, hdg_err, h_t - float(si["h"]))
         elif self.ils_policy is not None:
+            self.trim.reset()
             obs = build_ils_obs_scalar(si, n_pos, e_pos, rwy_rad, c.rwy_elev_m, c.approach_ias_ms, c.touchdown_ias_ms, on_ground, self.dev)
             raw_act = self.ils_policy.get_deterministic_action(obs).cpu().tolist()
         elif fallback_pid_act is not None:
+            self.trim.reset()
             raw_act = list(fallback_pid_act)
         else:
+            self.trim.reset()
             raw_act = self._goal_action(si, c.rwy_elev_m + max(0.0, (TDZ_N_M - n_pos) * GS_TAN), c.approach_ias_ms, rwy_rad)
 
         if self.blend_left > 0:
@@ -463,6 +538,7 @@ def run_xplane_mission(
     step = 0
     t_start = time.time()
     last_warn = 0.0
+    anchored = False
     try:
         while not max_steps or step < max_steps:
             t0 = time.time()
@@ -480,20 +556,25 @@ def run_xplane_mission(
             # X-Plane OpenGL: local_x = East (+), local_z = South (+) => North = -local_z
             n_world = -float(raw.get("local_z", 0.0))
             e_world = float(raw.get("local_x", 0.0))
+            if not anchored and rwy_n == 0.0 and rwy_e == 0.0:
+                # Геометрия миссии считается от торца ВПП. Без привязки ось оказывалась
+                # в точке старта симулятора (километры от аэродрома), и после передачи
+                # управления цель по курсу уводила самолёт в сторону.
+                rwy_n, rwy_e = n_world, e_world
+                print(f"[mission] ось ВПП привязана к позиции: N={rwy_n:.1f} E={rwy_e:.1f}",
+                      flush=True)
+            anchored = True
             dn, de = n_world - rwy_n, e_world - rwy_e
             n_pos = dn * math.cos(rwy_rad) + de * math.sin(rwy_rad)
             e_pos = -dn * math.sin(rwy_rad) + de * math.cos(rwy_rad)
-            on_ground = (si["h"] - rwy_elev_m) <= 0.6
+            agl = _agl(si, rwy_elev_m)
+            # Порог 1.5 м: с `y_agl` X-Plane на земле показывает высоту ЦТ над полосой
+            # (~1 м у C172), с MSL-оценкой это ~0..0.3 м. Оба варианта = «на земле».
+            on_ground = agl <= 1.5
 
-            in_takeoff = pilot.phase == MissionPhase.TAKEOFF
-            reason = (check_safety_envelope(
-                si,
-                min_h=-5.0 if pilot.phase in (MissionPhase.TAKEOFF, MissionPhase.ILS_APPROACH,
-                                              MissionPhase.FLARE, MissionPhase.ROLLOUT) else 50.0,
-                # На разбеге IAS ещё ниже 30 м/с: стандартный порог «сваливания» здесь
-                # означал бы аварийный сброс override до отрыва.
-                min_ias=0.0 if in_takeoff else 30.0,
-            ) if safety else None)
+            min_h, min_ias = safety_limits(pilot.phase, on_ground)
+            reason = (check_safety_envelope(si, min_h=min_h, min_ias=min_ias)
+                      if safety else None)
             if reason and not shadow:
                 print(f"[mission] АВАРИЙНЫЙ СБРОС override: {reason}", flush=True)
                 client.set_override(False)
@@ -511,11 +592,18 @@ def run_xplane_mission(
                     "time": time.time(), "step": step, "transport": channel_kind,
                     "mode": "mission_shadow" if shadow else "mission_control",
                     "phase": phase.value, "sent": sent, "cmd": list(cmd),
+                    # `act` — что реально ушло в сим (в shadow это ручка пилота):
+                    # по этим парам (obs_*, act) работает `autopilot bc`.
+                    "act": [round(float(x), 6) for x in sent],
+                    "obs_takeoff": ([round(float(x), 6) for x in
+                                     pilot.takeoff.observation(si, si["ctrl"]).detach().cpu().tolist()]
+                                    if (pilot.takeoff is not None and phase == MissionPhase.TAKEOFF)
+                                    else None),
                     "telemetry": si,
                 }, default=float) + "\n")
                 record_fp.flush()
             if step % max(1, hz) == 0:
-                print(f"[mission:{phase.value}] agl={si['h']-rwy_elev_m:5.1f}м N={n_pos:6.0f}м E={e_pos:+5.1f}м ias={si['ias']:4.1f}м/с", flush=True)
+                print(f"[mission:{phase.value}] agl={agl:5.1f}м N={n_pos:6.0f}м E={e_pos:+5.1f}м ias={si['ias']:4.1f}м/с", flush=True)
             step += 1
             slp = dt - (time.time() - t0)
             if slp > 0:

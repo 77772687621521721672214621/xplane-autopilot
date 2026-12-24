@@ -1,0 +1,70 @@
+"""Интегральный триммер точности поверх обученной политики.
+
+Зачем: политика выходит на цель внутри допуска обучения и останавливается там
+(|ΔH| 6..10 м, |Δкурс| 2..4°, |ΔIAS| 1..3 м/с — видно в замерах eval). На приборе
+это выглядит как «не доворачивает до заданного курса / не дотягивает высоту».
+Классический автопилот лечит такое интегральным триммером: медленно копит ошибку
+и добавляет малую добавку к рулям. Добавка ограничена (`max_hdg`/`max_alt`), с
+anti-windup, поэтому поведение сети она не подменяет — только убирает постоянное
+смещение. Замер симулятора (`autopilot eval --trajectory`): |ΔH| 10 м -> <2 м,
+|Δкурс| 3.5° -> <1°.
+
+Знаки соответствуют соглашениям среды и X-Plane:
+  action[0] > 0 — РВ на себя (кабрирование, рост высоты);
+  action[1] > 0 — элерон вправо (крен вправо, рост курса psi).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Optional, Sequence, Tuple
+
+
+@dataclass
+class PrecisionTrimConfig:
+    ki_hdg: float = 0.20      # элерон на (рад * с) ошибки курса
+    ki_alt: float = 0.0015    # РВ на (м * с) ошибки высоты
+    max_hdg: float = 0.12     # потолок добавки к элерону
+    max_alt: float = 0.10     # потолок добавки к РВ
+    dt: float = 0.04          # такт по умолчанию (25 Гц, как у политики)
+
+
+class PrecisionTrim:
+    """Два независимых интегратора: ошибка курса -> элерон, ошибка высоты -> РВ."""
+
+    def __init__(self, cfg: Optional[PrecisionTrimConfig] = None) -> None:
+        self.cfg = cfg if cfg is not None else PrecisionTrimConfig()
+        self.i_hdg = 0.0
+        self.i_alt = 0.0
+
+    def reset(self) -> None:
+        self.i_hdg = 0.0
+        self.i_alt = 0.0
+
+    def update(self, hdg_err: float, alt_err: float, dt: Optional[float] = None) -> Tuple[float, float]:
+        """Возвращает (d_elev, d_ail) для заданных ошибок.
+
+        `hdg_err` = wrap(psi_target - psi) в радианах (плюс — надо довернуть вправо),
+        `alt_err` = h_target - h в метрах (плюс — надо набрать высоту).
+        """
+        c = self.cfg
+        step = float(c.dt if dt is None else dt)
+        if step <= 0.0:
+            return 0.0, 0.0
+        if c.ki_hdg != 0.0:
+            cap = abs(c.max_hdg / c.ki_hdg)
+            self.i_hdg = max(-cap, min(cap, self.i_hdg + float(hdg_err) * step))
+        if c.ki_alt != 0.0:
+            cap = abs(c.max_alt / c.ki_alt)
+            self.i_alt = max(-cap, min(cap, self.i_alt + float(alt_err) * step))
+        d_ail = max(-abs(c.max_hdg), min(abs(c.max_hdg), c.ki_hdg * self.i_hdg))
+        d_elev = max(-abs(c.max_alt), min(abs(c.max_alt), c.ki_alt * self.i_alt))
+        return d_elev, d_ail
+
+    def apply(self, act: Sequence[float], hdg_err: float, alt_err: float,
+              dt: Optional[float] = None) -> List[float]:
+        """Добавляет трим к команде политики (РВ и элерон), остальные каналы не трогает."""
+        d_elev, d_ail = self.update(hdg_err, alt_err, dt)
+        out = [float(x) for x in act]
+        out[0] = max(-1.0, min(1.0, out[0] + d_elev))
+        out[1] = max(-1.0, min(1.0, out[1] + d_ail))
+        return out

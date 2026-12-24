@@ -30,7 +30,8 @@ from .state import CKPT_VERSION, check_meta
 
 
 def load_jsonl_dataset(path: str, obs_dim: int = GOAL_OBS_DIM,
-                       act_dim: int = ACT_DIM) -> Tuple[torch.Tensor, torch.Tensor, int]:
+                       act_dim: int = ACT_DIM,
+                       obs_key: str = "obs") -> Tuple[torch.Tensor, torch.Tensor, int]:
     """Читает obs/act из JSONL, отбрасывая битые/несовместимые строки."""
     obs_rows: List[List[float]] = []
     act_rows: List[List[float]] = []
@@ -48,7 +49,8 @@ def load_jsonl_dataset(path: str, obs_dim: int = GOAL_OBS_DIM,
             if not isinstance(rec, dict):
                 skipped += 1
                 continue
-            obs = rec.get("obs", rec.get("observation"))
+            # obs_key="obs_takeoff" — наблюдение политики взлёта (AGL, theta=pitch+gamma).
+            obs = rec.get(obs_key) if obs_key in rec else rec.get("obs", rec.get("observation"))
             act = rec.get("act", rec.get("manual"))
             if not isinstance(obs, (list, tuple)) or not isinstance(act, (list, tuple)):
                 skipped += 1
@@ -107,12 +109,13 @@ def train_bc(
     throttle_weight: float = 1.0,
     seed: int = 0,
     verbose: bool = True,
+    obs_key: str = "obs",
 ) -> Dict[str, Any]:
     """Дообучает политику supervised-регрессией на записанных действиях."""
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
     net, src_ck = _load_policy(checkpoint, dev)
-    obs, act, skipped = load_jsonl_dataset(data, net.obs_dim, net.act_dim)
+    obs, act, skipped = load_jsonl_dataset(data, net.obs_dim, net.act_dim, obs_key=obs_key)
     obs, act = obs.to(dev), act.to(dev)
     n = obs.shape[0]
     if n < 8:
@@ -189,11 +192,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--freeze-trunk", action="store_true", help="обучать только головы актора (быстрее)")
     ap.add_argument("--throttle-weight", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--obs-key", default="obs",
+                    help="поле наблюдения в JSONL (obs | obs_takeoff)")
     args = ap.parse_args(argv)
     res = train_bc(args.checkpoint, args.data, args.out, epochs=args.epochs,
                    batch_size=args.batch_size, lr=args.lr, device=args.device,
                    val_split=args.val_split, freeze_trunk=args.freeze_trunk,
-                   throttle_weight=args.throttle_weight, seed=args.seed)
+                   throttle_weight=args.throttle_weight, seed=args.seed, obs_key=args.obs_key)
     print(json.dumps(res, ensure_ascii=False))
 
 

@@ -46,7 +46,10 @@ class TakeoffPilotConfig:
     rwy_elev_m: float = 0.0
     climb_alt_m: float = 300.0          # = TakeoffEnvConfig.climb_alt_m (цель наблюдения)
     target_ias_ms: float = 42.0
-    engage_max_agl_m: float = 1.0
+    #: 2 м, а не 0.5: X-Plane `y_agl` на земле показывает высоту ЦТ над полосой
+    #: (у C172 со стойками ~1.0-1.2 м), а с MSL-оценкой это ~0-0.3 м. Порог должен
+    #: пропускать оба варианта, иначе политика взлёта не включится на ВПП.
+    engage_max_agl_m: float = 2.0
     engage_max_ias_ms: float = 8.0
     engage_max_hdg_err_deg: float = 8.0
     handoff_agl_m: float = 120.0        # передача goal-политике: 120 м AGL
@@ -64,7 +67,9 @@ def build_takeoff_observation(si: Dict[str, Any], ctrl: Sequence[float],
     """24-мерное наблюдение ровно как у `TakeoffFlightEnv` (AGL, theta=pitch+gamma, pqr=0)."""
     dev = dev or torch.device("cpu")
     ias = max(1.0, float(si["ias"]))
-    agl = max(0.0, float(si["h"]) - float(cfg.rwy_elev_m))
+    # AGL из X-Plane (`y_agl`) точнее, чем MSL минус угаданная высота ВПП.
+    agl = float(si["agl"]) if "agl" in si else (float(si["h"]) - float(cfg.rwy_elev_m))
+    agl = max(0.0, agl)
     gamma = math.atan2(float(si["vz"]), ias)
     theta = max(-0.4, min(0.4, float(si["theta"]) + gamma))
     zero = 0.0
@@ -87,24 +92,29 @@ class TakeoffPilot:
         self.cfg = cfg or TakeoffPilotConfig()
         self.dev = device or next(policy.parameters()).device
 
-    def agl(self, si: Dict[str, Any]) -> float:
+    def agl(self, si: Dict[str, Any], agl: Optional[float] = None) -> float:
+        """Высота над ВПП: явное значение (AGL из X-Plane) или MSL минус высота ВПП."""
+        if agl is not None:
+            return float(agl)
+        if "agl" in si:
+            return float(si["agl"])
         return float(si["h"]) - float(self.cfg.rwy_elev_m)
 
     def hdg_err_deg(self, psi: float) -> float:
         err = (float(psi) - float(self.cfg.rwy_heading_deg) * DEG + math.pi) % (2.0 * math.pi) - math.pi
         return abs(err) / DEG
 
-    def ready_to_engage(self, si: Dict[str, Any]) -> bool:
+    def ready_to_engage(self, si: Dict[str, Any], agl: Optional[float] = None) -> bool:
         """Включаться только стоя на ВПП по оси: иначе первый же шаг уводит с полосы."""
         c = self.cfg
-        return (self.agl(si) <= c.engage_max_agl_m
+        return (self.agl(si, agl) <= c.engage_max_agl_m
                 and float(si["ias"]) <= c.engage_max_ias_ms
                 and self.hdg_err_deg(float(si["psi"])) <= c.engage_max_hdg_err_deg)
 
-    def should_handoff(self, si: Dict[str, Any]) -> bool:
+    def should_handoff(self, si: Dict[str, Any], agl: Optional[float] = None) -> bool:
         """Маршрутной политике отдаём набор без просадки и с крыльями ровно."""
         c = self.cfg
-        return (self.agl(si) >= c.handoff_agl_m
+        return (self.agl(si, agl) >= c.handoff_agl_m
                 and float(si["vz"]) >= c.handoff_min_vz_ms
                 and abs(float(si["phi"])) <= c.handoff_max_roll_deg * DEG)
 

@@ -72,13 +72,15 @@ DATAREFS: Tuple[Tuple[str, str], ...] = (
     ("sim/flightmodel/position/Q", "q_dps"),                     # град/с -> рад/с
     ("sim/flightmodel/position/R", "r_dps"),                     # град/с -> рад/с
     ("sim/flightmodel/position/beta", "beta_deg"),               # градусы -> рад
-    ("sim/flightmodel/position/psi", "psi_deg"),                 # градусы -> рад
+    ("sim/flightmodel/position/psi", "psi_deg"),                 # истинный курс, градусы
+    ("sim/flightmodel/position/mag_psi", "mag_psi_deg"),         # магнитный курс (как в кабине)
     ("sim/cockpit2/controls/yoke_pitch_ratio", "ctrl_elev"),     # [-1, 1]
     ("sim/cockpit2/controls/yoke_roll_ratio", "ctrl_ail"),       # [-1, 1]
     ("sim/cockpit2/controls/yoke_heading_ratio", "ctrl_rud"),    # [-1, 1]
     ("sim/flightmodel/engine/ENGN_thro[0]", "ctrl_thr"),         # [0, 1] -> в действии [-1, 1]
     ("sim/flightmodel/position/local_x", "local_x"),             # Восток (+), м
     ("sim/flightmodel/position/local_z", "local_z"),             # Юг (+ => North = -local_z), м
+    ("sim/flightmodel/position/y_agl", "agl_m"),                 # м AGL: реальная высота над землёй
 )
 
 
@@ -181,7 +183,7 @@ def xplane_raw_to_si(raw: Dict[str, float]) -> Dict[str, float]:
         return (rad + math.pi) % (2.0 * math.pi) - math.pi
 
     thr_01 = max(0.0, min(1.0, float(raw.get("ctrl_thr", 0.5))))
-    return {
+    si = {
         "h": float(raw["h"]),
         "ias": float(raw["ias_kt"]) * KNOTS_TO_MS,
         "vz": float(raw["vz"]),
@@ -191,7 +193,11 @@ def xplane_raw_to_si(raw: Dict[str, float]) -> Dict[str, float]:
         "q": float(raw["q_dps"]) * DEG,
         "r": float(raw["r_dps"]) * DEG,
         "beta": float(raw["beta_deg"]) * DEG,
-        "psi": _wrap(float(raw["psi_deg"]) * DEG),
+        # Курс берём МАГНИТНЫЙ — ровно то, что показывает панель в кабине и что
+        # пользователь вводит в задатчик (полоса 27 = 270°). Истинный курс отличается
+        # на магнитное склонение (Челябинск ~+14.5°): на полосе 270 панель показывала
+        # 285, ось ВПП не совпадала, и политика взлёта/маршрута уводила самолёт в сторону.
+        "psi": _wrap(float(raw.get("mag_psi_deg", raw["psi_deg"])) * DEG),
         "ctrl": [
             max(-1.0, min(1.0, float(raw.get("ctrl_elev", 0.0)))),
             max(-1.0, min(1.0, float(raw.get("ctrl_ail", 0.0)))),
@@ -199,6 +205,11 @@ def xplane_raw_to_si(raw: Dict[str, float]) -> Dict[str, float]:
             2.0 * thr_01 - 1.0,
         ],
     }
+    if "agl_m" in raw:
+        # Высота над землёй из X-Plane (`y_agl`) точнее, чем MSL минус угаданная
+        # пользователем высота ВПП. В симуляторе датчика нет — ключа просто не будет.
+        si["agl"] = float(raw["agl_m"])
+    return si
 
 
 def telemetry_jump(prev_h: Optional[float], h: float, threshold_m: float = 150.0) -> bool:
@@ -224,16 +235,22 @@ def limit_bank_command(si: Dict[str, float], action: Sequence[float], max_bank_d
     return cmd, True
 
 
-def check_safety_envelope(si: Dict[str, float], min_h: float = 50.0, max_phi_deg: float = 65.0,
-                          max_theta_deg: float = 50.0, min_ias: float = 30.0) -> Optional[str]:
-    """Проверяет, не вышел ли самолёт за безопасные границы; при нарушении возвращает причину."""
-    if si["h"] < min_h:
+def check_safety_envelope(si: Dict[str, float], min_h: Optional[float] = 50.0, max_phi_deg: float = 65.0,
+                          max_theta_deg: float = 50.0, min_ias: Optional[float] = 30.0) -> Optional[str]:
+    """Проверяет, не вышел ли самолёт за безопасные границы; при нарушении возвращает причину.
+
+    `min_h = None` / `min_ias = None` отключают соответствующую проверку: на земле они
+    неприменимы (высота равна высоте аэродрома, IAS на стоянке ~0 и при ветре бывает
+    отрицательным). Раньше конверт срабатывал сразу после «Старта» на ВПП и выключал
+    override до начала разбега.
+    """
+    if min_h is not None and si["h"] < min_h:
         return f"low altitude {si['h']:.1f} m"
     if abs(si["phi"]) > max_phi_deg * DEG:
         return f"excessive bank {si['phi'] / DEG:.1f} deg"
     if abs(si["theta"]) > max_theta_deg * DEG:
         return f"excessive pitch {si['theta'] / DEG:.1f} deg"
-    if si["ias"] < min_ias:
+    if min_ias is not None and si["ias"] < min_ias:
         return f"near stall IAS {si['ias']:.1f} m/s"
     return None
 
@@ -262,6 +279,7 @@ class BridgeConfig:
     throttle_idle: float = 0.06      # минимальный рычаг кривой газа
     throttle_gamma: float = 0.85     # нелинейность кривой газа (середина приподнята)
     safety: bool = True              # аварийный сброс override при выходе за конверт
+    precision_trim: bool = True      # интегральная доводка курса/высоты до задатчика
     teleport_jump_m: float = 150.0   # игнорировать тик после ручного перемещения в меню X-Plane
     teleport_ignore_s: float = 0.5   # пауза политики после teleport, чтобы сбросить фильтры
     max_bank_normal_deg: float = 30.0
@@ -604,6 +622,7 @@ def run_bridge(checkpoint: str, cfg: BridgeConfig, device: Optional[str] = None,
     from ..check import configure_fp32_eager
     from ..rl.policy import ActorCriticNet
     from ..sim.goal_env import GoalEnvConfig, build_goal_observation
+    from .trim import PrecisionTrim, PrecisionTrimConfig
 
     configure_fp32_eager()
     install_sigterm_handler()
@@ -630,6 +649,7 @@ def run_bridge(checkpoint: str, cfg: BridgeConfig, device: Optional[str] = None,
           f"thr idle={cfg.throttle_idle:.2f} gamma={cfg.throttle_gamma:.2f}", flush=True)
 
     smoother = ControlSmoother(cfg, dt)
+    trim = PrecisionTrim(PrecisionTrimConfig(dt=dt))
     record_fp = open(cfg.record, "a", encoding="utf-8") if cfg.record else None
     if not cfg.shadow:
         client.set_override(True)
@@ -660,6 +680,7 @@ def run_bridge(checkpoint: str, cfg: BridgeConfig, device: Optional[str] = None,
                 last_h = si["h"]
                 teleport_ignore_until = now + max(0.0, cfg.teleport_ignore_s)
                 smoother.reset(*si["ctrl"])
+                trim.reset()
                 time.sleep(dt)
                 continue
             last_h = si["h"]
@@ -712,6 +733,18 @@ def run_bridge(checkpoint: str, cfg: BridgeConfig, device: Optional[str] = None,
             trim_kp = float(GoalEnvConfig().spd_trim_kp)
             if trim_kp and cfg.target_ias_ms is not None:
                 act[3] = max(-1.0, min(1.0, act[3] - trim_kp * (si["ias"] - float(cfg.target_ias_ms))))
+
+            # Интегральный триммер точности: политика останавливается внутри допуска
+            # обучения (|ΔH| 6..10 м, |Δкурс| 2..4°) — на приборе это «не доворачивает».
+            # Медленная добавка к РВ/элерону убирает постоянное смещение (потолок ±0.12).
+            if cfg.precision_trim and not cfg.shadow and (cfg.target_hdg_deg is not None
+                                                         or cfg.target_alt_m is not None):
+                hdg_err = 0.0
+                if cfg.target_hdg_deg is not None:
+                    hdg_err = ((float(cfg.target_hdg_deg) * DEG - si["psi"] + math.pi)
+                               % (2.0 * math.pi)) - math.pi
+                alt_err = 0.0 if cfg.target_alt_m is None else (float(cfg.target_alt_m) - si["h"])
+                act = trim.apply(act, hdg_err, alt_err, dt)
 
             if cfg.shadow:
                 sent = list(si["ctrl"])          # BC: что реально делал пилот
@@ -812,6 +845,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--thr-gamma", type=float, default=0.85, help="нелинейность кривой газа")
     ap.add_argument("--no-safety", action="store_true",
                     help="не сбрасывать override при выходе за конверт (только для отладки)")
+    ap.add_argument("--no-trim", action="store_true",
+                    help="отключить интегральную доводку курса/высоты до задатчика")
     ap.add_argument("--max-steps", type=int, default=0, help="остановиться через N тиков (0 = без лимита)")
     ap.add_argument("--device", default=None)
     args = ap.parse_args(argv)
@@ -837,6 +872,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         throttle_idle=args.thr_idle,
         throttle_gamma=args.thr_gamma,
         safety=not args.no_safety,
+        precision_trim=not args.no_trim,
         record=args.record,
         control_file=args.control_file,
     )

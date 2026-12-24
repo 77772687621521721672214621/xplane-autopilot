@@ -83,6 +83,28 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertIsNotNone(check_safety_envelope({**ok, "h": 30.0}))
         self.assertIsNotNone(check_safety_envelope({**ok, "ias": 25.0}))
         self.assertIsNotNone(check_safety_envelope({**ok, "phi": 1.3}))
+        # None отключает проверку (на земле высота = высота аэродрома, IAS ~0)
+        self.assertIsNone(check_safety_envelope({**ok, "h": 10.0, "ias": 0.0},
+                                                min_h=None, min_ias=None))
+        self.assertIsNotNone(check_safety_envelope({**ok, "ias": 10.0}, min_h=None, min_ias=12.0))
+
+    def test_magnetic_heading_and_agl_from_xplane(self):
+        base = {
+            "h": 100.0, "ias_kt": 60.0, "vz": 0.0, "phi_deg": 0.0, "theta_deg": 0.0,
+            "p_dps": 0.0, "q_dps": 0.0, "r_dps": 0.0, "beta_deg": 0.0,
+            "psi_deg": 284.5, "mag_psi_deg": 270.0,
+            "ctrl_elev": 0.0, "ctrl_ail": 0.0, "ctrl_rud": 0.0, "ctrl_thr": 0.5,
+        }
+        si = xplane_raw_to_si(base)
+        # Курс — магнитный (как на панели в кабине), а не истинный
+        self.assertAlmostEqual(si["psi"], math.radians(-90.0), places=5)
+        self.assertNotIn("agl", si)                     # датчика нет — ключа нет
+        si = xplane_raw_to_si({**base, "agl_m": 1.2})
+        self.assertAlmostEqual(si["agl"], 1.2, places=5)
+        # Без mag_psi (старый транспорт) — откат на истинный курс
+        legacy = {k: v for k, v in base.items() if k != "mag_psi_deg"}
+        self.assertAlmostEqual(xplane_raw_to_si(legacy)["psi"],
+                               math.radians(-75.5), places=5)
 
     def test_teleport_detection_and_bank_limiter(self):
         self.assertFalse(telemetry_jump(None, 1000.0))
