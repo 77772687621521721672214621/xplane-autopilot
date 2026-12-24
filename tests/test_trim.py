@@ -43,8 +43,9 @@ class PrecisionTrimTests(unittest.TestCase):
         self.assertGreaterEqual(act[1], -1.0)
         self.assertGreaterEqual(act[2], -1.0)
         self.assertEqual(act[3], 0.5)
-        # Газ не трогаем; РН добавляется только при ненулевой ошибке курса
-        self.assertEqual(trim.apply([0.0, 0.0, 0.0, 0.5], 0.0, 0.0)[2], 0.0)
+        # Газ не трогаем; на нулевой ошибке свежий трим ничего не добавляет
+        self.assertEqual(PrecisionTrim().apply([0.0, 0.0, 0.0, 0.5], 0.0, 0.0)[2], 0.0)
+        self.assertEqual(PrecisionTrim().apply([0.0, 0.0, 0.0, 0.5], 0.0, 0.0)[3], 0.5)
 
     def test_closed_loop_removes_steady_state_offset(self):
         """Политика с постоянным смещением: без трима ошибка остаётся, с тримом -> ~0."""
