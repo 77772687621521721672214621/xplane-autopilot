@@ -76,8 +76,8 @@ class MissionConfig:
     #: на 4500 м она выходит из распределения и разбивается за 9 с (замер миссии:
     #: `simulate_mission_trajectory` 4800 м / lat 220). Маршрутная (goal) политика
     #: держит ось лучше, поэтому ждём |e_pos| <= capture_lat_m и доворот <= capture_hdg_deg.
-    capture_lat_m: float = 40.0
-    capture_hdg_deg: float = 25.0
+    capture_lat_m: float = 15.0
+    capture_hdg_deg: float = 15.0
     blend_steps: int = 20               # 0.8 с плавного кросс-блендинга при смене политики
     cruise_alt_m: float = 260.0
     cruise_ias_ms: float = 45.0
