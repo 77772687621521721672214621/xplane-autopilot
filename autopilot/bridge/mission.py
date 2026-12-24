@@ -140,8 +140,15 @@ class MissionConfig:
     #: замер с `_track_psi` в заходе: e 14.9 -> 22.9 м и уход на второй круг (calm),
     #: e +26 м на выравнивании (ветер 3). С медленным интегралом: касание e +5.7 (штиль),
     #: +21.3 (ветер 3) — внутри кромки 22.5 м.
-    ils_xtrim_ki_deg: float = 0.0022
+    ils_xtrim_ki_deg: float = 0.008
     ils_xtrim_max_deg: float = 10.0
+    #: В заходе тот же контур по путевому углу, но с дальней точкой прицеливания:
+    #: он вырождается в ОЦЕНКУ УГЛА СНОСА (ψ_cmd = ψ − γ_путевой = курс + снос) и
+    #: подаёт его в `psi_ref`. Сеть ветра не видит: при ветре 5 м/с её равновесие —
+    #: e=+45..+60 м (замер `sweep_ils`, ki 0.0022). С оценкой сноса в psi_ref сеть
+    #: перестаёт «бороться» с углом упреждения, а остаток сноса добирает интеграл.
+    ils_track_aim_m: float = 4000.0
+    ils_track_gain: float = 0.5
     #: Страховочная доводка выравнивания (аналог `takeoff_assist`): сеть касается с
     #: вертикальной скоростью -3.3 м/с при допуске -2.6 м/с (замер миссии 4800 м, штиль
     #: и ветер 3 м/с: vz=-3.30/-3.42 на h=1.6 м) и с ошибкой курса ~10° при допуске 12°.
@@ -385,11 +392,14 @@ class MissionPilot:
         self._prev_e = None
         self._gtrack = None
 
-    def _track_psi(self, n_pos: float, e_pos: float, psi: float) -> float:
+    def _track_psi(self, n_pos: float, e_pos: float, psi: float,
+                   aim_m: Optional[float] = None, gain: Optional[float] = None) -> float:
         """Задатчик курса по путевому углу: наведение на точку оси + компенсация сноса.
 
         Координаты `n_pos`/`e_pos` — вдоль/поперёк оси ВПП, `psi` — курс относительно
         оси (как их отдаёт `xplane_raw_to_si` после поворота на курс ВПП).
+        `aim_m`/`gain` — переопределение дальности точки прицеливания и усиления
+        (в заходе ILS дальность большая, чтобы контур работал как оценка угла сноса).
         """
         c = self.cfg
         dt = max(1e-3, float(c.trim_dt))
@@ -407,12 +417,14 @@ class MissionPilot:
                 a = min(1.0, dt / max(1e-3, float(c.track_tau_s)))
                 d = ((g_inst - self._gtrack + math.pi) % (2.0 * math.pi)) - math.pi
                 self._gtrack = ((self._gtrack + a * d + math.pi) % (2.0 * math.pi)) - math.pi
-        g_des = math.atan2(-e_pos, max(200.0, float(c.track_aim_m)))
+        aim = float(c.track_aim_m if aim_m is None else aim_m)
+        k = float(c.track_gain if gain is None else gain)
+        g_des = math.atan2(-e_pos, max(200.0, aim))
         if self._gtrack is None:
             return psi + g_des
         corr = ((g_des - self._gtrack + math.pi) % (2.0 * math.pi)) - math.pi
         lim = math.radians(abs(float(c.track_max_deg)))
-        corr = max(-lim, min(lim, float(c.track_gain) * corr))
+        corr = max(-lim, min(lim, k * corr))
         return psi + corr
 
     def _assist_takeoff(self, act: List[float], si: Dict[str, Any]) -> List[float]:
@@ -474,13 +486,17 @@ class MissionPilot:
                 # Убираем постоянное смещение политики (|ΔH| 6..10 м, |Δкурс| 2..4°).
                 raw_act = self.trim.apply(raw_act, hdg_err, h_t - float(si["h"]))
         elif self.ils_policy is not None:
-            if phase == MissionPhase.ILS_APPROACH and c.ils_xtrim_ki_deg > 0.0:
-                ki = math.radians(c.ils_xtrim_ki_deg)
-                lim = math.radians(abs(c.ils_xtrim_max_deg)) / ki
-                self.ils_int = max(-lim, min(lim, self.ils_int + e_pos * c.trim_dt))
-                psi_ref = rwy_rad - ki * self.ils_int
+            if phase == MissionPhase.ILS_APPROACH and not on_ground:
+                psi_ref = self._track_psi(n_pos, e_pos, float(si["psi"]),
+                                          aim_m=c.ils_track_aim_m, gain=c.ils_track_gain)
+                if c.ils_xtrim_ki_deg > 0.0:
+                    ki = math.radians(c.ils_xtrim_ki_deg)
+                    lim = math.radians(abs(c.ils_xtrim_max_deg)) / ki
+                    self.ils_int = max(-lim, min(lim, self.ils_int + e_pos * c.trim_dt))
+                    psi_ref -= ki * self.ils_int
             else:
                 self.ils_int = 0.0
+                self._reset_track()
                 psi_ref = rwy_rad
             obs = build_ils_obs_scalar(si, n_pos, e_pos, rwy_rad, c.rwy_elev_m, c.approach_ias_ms,
                                        c.touchdown_ias_ms, on_ground, self.dev, psi_ref_rad=psi_ref)
