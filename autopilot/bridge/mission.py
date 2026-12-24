@@ -244,6 +244,7 @@ class MissionPilot:
         self.go_around_count = 0
         self.cross_int = 0.0            # ∫ e_pos dt, м·с (оценка бокового сноса)
         self.ils_int = 0.0              # ∫ e_pos dt в заходе ILS (упреждение против сноса)
+        self._trim_phase: Optional[MissionPhase] = None
 
     def update_phase(self, n_pos: float, e_pos: float, h: float, psi: float, phi: float, ias: float,
                      on_ground: bool, vz: float = 0.0, agl: Optional[float] = None) -> MissionPhase:
@@ -364,12 +365,16 @@ class MissionPilot:
         rwy_rad = c.rwy_heading_deg * DEG
         if phase != MissionPhase.CRUISE:
             self.cross_int = 0.0
+        if phase != self._trim_phase:
+            # Смена фазы — новый контур: интегральные триммеры начинают с нуля
+            # (в частности, сброс упреждения сноса при переходе на выравнивание).
+            self.trim.reset()
+            self._trim_phase = phase
 
         if phase == MissionPhase.TAKEOFF and self.takeoff is not None:
             raw_act = self.takeoff.action(si, si["ctrl"])
             if c.takeoff_assist:
                 raw_act = self._assist_takeoff(raw_act, si)
-            self.trim.reset()
         elif phase in (MissionPhase.CRUISE, MissionPhase.GO_AROUND):
             if phase == MissionPhase.GO_AROUND:
                 h_t, v_t, psi_t = c.rwy_elev_m + c.go_around_alt_m, 50.0, rwy_rad
@@ -391,7 +396,6 @@ class MissionPilot:
                 hdg_err = ((psi_t - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
                 raw_act = self.trim.apply(raw_act, hdg_err, h_t - float(si["h"]))
         elif self.ils_policy is not None:
-            self.trim.reset()
             if phase == MissionPhase.ILS_APPROACH and c.ils_xtrim_ki_deg > 0.0:
                 ki = math.radians(c.ils_xtrim_ki_deg)
                 lim = math.radians(abs(c.ils_xtrim_max_deg)) / ki
@@ -403,11 +407,15 @@ class MissionPilot:
             obs = build_ils_obs_scalar(si, n_pos, e_pos, rwy_rad, c.rwy_elev_m, c.approach_ias_ms,
                                        c.touchdown_ias_ms, on_ground, self.dev, psi_ref_rad=psi_ref)
             raw_act = self.ils_policy.get_deterministic_action(obs).cpu().tolist()
+            if c.precision_trim and not on_ground:
+                # Доводка курса до задатчика (в заходе — с упреждением сноса, на
+                # выравнивании — ось ВПП): сеть касается с ошибкой курса ~10° при
+                # допуске 12° и в миссии это давало «плохое касание» (e=+14, vz=-2.5).
+                hdg_err = ((psi_ref - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
+                raw_act = self.trim.apply(raw_act, hdg_err, 0.0)
         elif fallback_pid_act is not None:
-            self.trim.reset()
             raw_act = list(fallback_pid_act)
         else:
-            self.trim.reset()
             raw_act = self._goal_action(si, c.rwy_elev_m + max(0.0, (TDZ_N_M - n_pos) * GS_TAN), c.approach_ias_ms, rwy_rad)
 
         if self.blend_left > 0:
