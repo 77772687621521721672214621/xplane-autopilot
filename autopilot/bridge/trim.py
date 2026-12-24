@@ -26,6 +26,13 @@ class PrecisionTrimConfig:
     max_hdg: float = 0.12     # потолок добавки к элерону
     max_alt: float = 0.10     # потолок добавки к РВ
     dt: float = 0.04          # такт по умолчанию (25 Гц, как у политики)
+    #: Зона интегрирования (anti-windup): при |ошибке| больше зоны интеграл не
+    #: копится — большие ошибки отрабатывает сама политика. Без этого на старте
+    #: (ошибка курса 24°) трим насыщался (+0.12 элерона) и потом 20-30 с
+    #: «доворачивал» самолёт вправо, когда цель уже была слева (замер: e=+26 м
+    #: у ВПП, курс +3° при цели −2°). 0 — без зоны (интегрируем всегда).
+    band_hdg: float = 0.0     # рад
+    band_alt: float = 0.0     # м
 
 
 class PrecisionTrim:
@@ -52,10 +59,12 @@ class PrecisionTrim:
             return 0.0, 0.0
         if c.ki_hdg != 0.0:
             cap = abs(c.max_hdg / c.ki_hdg)
-            self.i_hdg = max(-cap, min(cap, self.i_hdg + float(hdg_err) * step))
+            if c.band_hdg <= 0.0 or abs(float(hdg_err)) <= c.band_hdg:
+                self.i_hdg = max(-cap, min(cap, self.i_hdg + float(hdg_err) * step))
         if c.ki_alt != 0.0:
             cap = abs(c.max_alt / c.ki_alt)
-            self.i_alt = max(-cap, min(cap, self.i_alt + float(alt_err) * step))
+            if c.band_alt <= 0.0 or abs(float(alt_err)) <= c.band_alt:
+                self.i_alt = max(-cap, min(cap, self.i_alt + float(alt_err) * step))
         d_ail = max(-abs(c.max_hdg), min(abs(c.max_hdg), c.ki_hdg * self.i_hdg))
         d_elev = max(-abs(c.max_alt), min(abs(c.max_alt), c.ki_alt * self.i_alt))
         return d_elev, d_ail

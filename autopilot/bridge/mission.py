@@ -101,6 +101,10 @@ class MissionConfig:
     trim_alt_ki: float = 0.0015
     trim_max: float = 0.12
     trim_dt: float = 0.04
+    #: Зона интегрирования трима: ошибки больше зоны отрабатывает политика,
+    #: иначе интеграл насыщается на переходных процессах (см. `bridge/trim.py`).
+    trim_band_hdg_deg: float = 5.0
+    trim_band_alt_m: float = 0.0
     #: Контур удержания оси (маршрут и заход ILS): наводимся на точку оси ВПП впереди
     #: и компенсируем снос по ИЗМЕРЕННОМУ путевому углу. Политика ветра не видит и
     #: летит с нулевым углом упреждения: замер `simulate_mission_trajectory` (4800 м,
@@ -246,7 +250,9 @@ class MissionPilot:
                                                       ki_alt=self.cfg.trim_alt_ki,
                                                       max_hdg=self.cfg.trim_max,
                                                       max_alt=self.cfg.trim_max,
-                                                      dt=self.cfg.trim_dt))
+                                                      dt=self.cfg.trim_dt,
+                                                      band_hdg=math.radians(abs(self.cfg.trim_band_hdg_deg)),
+                                                      band_alt=abs(self.cfg.trim_band_alt_m)))
         self.phase = MissionPhase.CRUISE
         self.blend_left = 0
         self.prev_cmd = [0.0, 0.0, 0.0, 0.0]

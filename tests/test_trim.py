@@ -67,5 +67,24 @@ class PrecisionTrimTests(unittest.TestCase):
         self.assertLess(with_trim, no_trim / 5.0)
 
 
+    def test_band_freezes_integral_for_large_errors(self):
+        """Вне зоны интеграл не копится, внутри зоны — копится (anti-windup)."""
+        trim = PrecisionTrim(PrecisionTrimConfig(band_hdg=math.radians(5.0), band_alt=5.0))
+        for _ in range(200):
+            trim.update(math.radians(24.0), 50.0)
+        self.assertEqual((trim.i_hdg, trim.i_alt), (0.0, 0.0))
+        self.assertEqual(trim.update(math.radians(3.0), 2.0), trim.update(math.radians(3.0), 2.0))
+        self.assertNotEqual(trim.i_hdg, 0.0)
+        self.assertNotEqual(trim.i_alt, 0.0)
+        # Насыщение в зоне и удержание: после выхода ошибки за зону интеграл замирает
+        for _ in range(5000):
+            trim.update(math.radians(4.0), 4.0)
+        cap_hdg, cap_alt = trim.i_hdg, trim.i_alt
+        for _ in range(500):
+            trim.update(math.radians(30.0), 100.0)
+        self.assertAlmostEqual(trim.i_hdg, cap_hdg, places=6)
+        self.assertAlmostEqual(trim.i_alt, cap_alt, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()
