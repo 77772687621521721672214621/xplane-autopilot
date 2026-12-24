@@ -123,6 +123,13 @@ class MissionConfig:
     track_gain: float = 1.0           # доля ошибки путевого угла в задатчик курса
     track_tau_s: float = 0.8          # сглаживание оценки путевого угла, с
     track_max_deg: float = 25.0       # ограничение поправки курса, °
+    #: П-доводка курса РУЛЁМ в маршруте: у сети отклик РН на ошибку курса слабый
+    #: (0.029/град, замер: ошибка курса 3° -> РН +0.06) плюс смещение +0.14 РН на нуле.
+    #: Без П-доводки контур по путевому углу раскачивался: замер `sweep_track` (штиль)
+    #: e на −3000/−2600 м = +46.5/+21.8 м, захват ILS только на −895 м.
+    #: РН в этом контуре — штатный канал курса (в динамике курсом управляет РН, а не крен).
+    track_rud_kp: float = 0.6         # РН на рад ошибки курса
+    track_rud_max: float = 0.40       # потолок П-добавки к РН
     #: Упреждение сноса в ЗАХОДЕ ILS: медленный интеграл бокового смещения в задатчик
     #: курса ILS-сети (через `psi_ref`). Контур `_track_psi` в заходе не годится: сеть
     #: сама держит луч (loc_dot/e) и быстрый внешний контур по курсу с ней конфликтует —
@@ -454,9 +461,12 @@ class MissionPilot:
                 h_t = c.rwy_elev_m + max(60.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN))
                 v_t = c.cruise_ias_ms
             raw_act = self._goal_action(si, h_t, v_t, psi_t)
+            hdg_err = ((psi_t - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
+            if c.track_rud_kp > 0.0 and phase == MissionPhase.CRUISE:
+                d_rud = max(-c.track_rud_max, min(c.track_rud_max, c.track_rud_kp * hdg_err))
+                raw_act[2] = max(-1.0, min(1.0, raw_act[2] + d_rud))
             if c.precision_trim:
                 # Убираем постоянное смещение политики (|ΔH| 6..10 м, |Δкурс| 2..4°).
-                hdg_err = ((psi_t - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
                 raw_act = self.trim.apply(raw_act, hdg_err, h_t - float(si["h"]))
         elif self.ils_policy is not None:
             if phase == MissionPhase.ILS_APPROACH and c.ils_xtrim_ki_deg > 0.0:
