@@ -489,6 +489,8 @@ def simulate_mission_trajectory(
 
     t_s, n_m, e_m, h_m, h_gs_m = [], [], [], [], []
     loc_dots, gs_dots, ias_ms, vz_ms, phi_deg, theta_deg = [], [], [], [], [], []
+    hdg_err_deg: List[float] = []
+    rwy_rad_sim = pilot.cfg.rwy_heading_deg * DEG
     elev, ail, rud, thr, phases = [], [], [], [], []
 
     terminated, truncated, success = False, False, False
@@ -519,6 +521,7 @@ def simulate_mission_trajectory(
         vz_ms.append(round(si["vz"], 2))
         phi_deg.append(round(si["phi"] / DEG, 2))
         theta_deg.append(round(si["theta"] / DEG, 2))
+        hdg_err_deg.append(round((((rwy_rad_sim - si["psi"] + math.pi) % (2.0 * math.pi)) - math.pi) / DEG, 2))
         elev.append(round(cmd[0], 3))
         ail.append(round(cmd[1], 3))
         rud.append(round(cmd[2], 3))
@@ -557,6 +560,7 @@ def simulate_mission_trajectory(
             "t_s": t_s, "n_m": n_m, "e_m": e_m, "h_m": h_m, "h_gs_m": h_gs_m,
             "loc_dot": loc_dots, "gs_dot": gs_dots,
             "ias_ms": ias_ms, "vz_ms": vz_ms, "phi_deg": phi_deg, "theta_deg": theta_deg,
+            "hdg_err_deg": hdg_err_deg,
             "elev": elev, "ail": ail, "rud": rud, "thr": thr, "phase": phases,
         },
     }
