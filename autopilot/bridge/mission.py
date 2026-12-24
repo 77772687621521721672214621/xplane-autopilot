@@ -101,19 +101,17 @@ class MissionConfig:
     trim_alt_ki: float = 0.0015
     trim_max: float = 0.12
     trim_dt: float = 0.04
-    #: Интеграл бокового смещения в маршрутной фазе (`e_pos`) — оценка сноса. Политика
-    #: маршрута не видит ветра и летит с нулевым углом упреждения: при боковом ветре
-    #: 5 м/с замер `simulate_mission_trajectory` (4800 м, lat 220) дал e = +56..+197 м
-    #: на всей трассе, самолёт прошёл над ВПП на 150 м в фазе CRUISE и не попал в створ.
-    #: Интеграл сдвигает задатчик курса против сноса (классический контур LOC).
-    xtrim_ki_deg: float = 0.0012          # °/(м·с): 100 м сноса за 60 с -> ~7° упреждения
-    xtrim_max_deg: float = 12.0           # ограничение упреждения (≈ ветер 9 м/с на 42 м/с)
-    #: То же упреждение, но в заходе ILS: подаётся как сдвиг задатчика курса в `hdg_err`.
-    #: Замер миссии (4800 м, lat 220, штиль): после передачи на 2600 м с e=-21 политика
-    #: ушла к e=+31 у торца и ушла на второй круг. Сбрасывается на выравнивании —
-    #: там самолёт должен выровняться по оси (de-crab).
-    ils_xtrim_ki_deg: float = 0.0022
-    ils_xtrim_max_deg: float = 10.0
+    #: Контур удержания оси (маршрут и заход ILS): наводимся на точку оси ВПП впереди
+    #: и компенсируем снос по ИЗМЕРЕННОМУ путевому углу. Политика ветра не видит и
+    #: летит с нулевым углом упреждения: замер `simulate_mission_trajectory` (4800 м,
+    #: lat 220, ветер 5 м/с) — e=+56..+197 м на всей трассе, самолёт прошёл над ВПП
+    #: на 150 м в фазе CRUISE; а в заходе ILS-сеть держит боковое смещение ~+20 м
+    #: (её допуск обучения) и касается у кромки (e=+21.3 при кромке 22.5).
+    #: Закон: ψ_cmd = ψ + k * wrap(γ_цели - γ_путевой), γ_цели = atan2(-e, track_aim_m).
+    track_aim_m: float = 900.0        # дальность точки прицеливания по оси, м
+    track_gain: float = 1.0           # доля ошибки путевого угла в задатчик курса
+    track_tau_s: float = 0.8          # сглаживание оценки путевого угла, с
+    track_max_deg: float = 25.0       # ограничение поправки курса, °
     #: Страховочная доводка выравнивания (аналог `takeoff_assist`): сеть касается с
     #: вертикальной скоростью -3.3 м/с при допуске -2.6 м/с (замер миссии 4800 м, штиль
     #: и ветер 3 м/с: vz=-3.30/-3.42 на h=1.6 м) и с ошибкой курса ~10° при допуске 12°.
@@ -253,9 +251,10 @@ class MissionPilot:
         self.blend_left = 0
         self.prev_cmd = [0.0, 0.0, 0.0, 0.0]
         self.go_around_count = 0
-        self.cross_int = 0.0            # ∫ e_pos dt, м·с (оценка бокового сноса)
-        self.ils_int = 0.0              # ∫ e_pos dt в заходе ILS (упреждение против сноса)
         self._trim_phase: Optional[MissionPhase] = None
+        self._prev_n: Optional[float] = None
+        self._prev_e: Optional[float] = None
+        self._gtrack: Optional[float] = None
 
     def update_phase(self, n_pos: float, e_pos: float, h: float, psi: float, phi: float, ias: float,
                      on_ground: bool, vz: float = 0.0, agl: Optional[float] = None) -> MissionPhase:
@@ -346,6 +345,41 @@ class MissionPilot:
             act[3] = max(-1.0, min(1.0, act[3] - kp * (float(si["ias"]) - float(v_t))))
         return act
 
+    def _reset_track(self) -> None:
+        self._prev_n = None
+        self._prev_e = None
+        self._gtrack = None
+
+    def _track_psi(self, n_pos: float, e_pos: float, psi: float) -> float:
+        """Задатчик курса по путевому углу: наведение на точку оси + компенсация сноса.
+
+        Координаты `n_pos`/`e_pos` — вдоль/поперёк оси ВПП, `psi` — курс относительно
+        оси (как их отдаёт `xplane_raw_to_si` после поворота на курс ВПП).
+        """
+        c = self.cfg
+        dt = max(1e-3, float(c.trim_dt))
+        if self._prev_n is None:
+            self._prev_n, self._prev_e = n_pos, e_pos
+            return psi
+        dn = n_pos - self._prev_n
+        de = e_pos - self._prev_e
+        self._prev_n, self._prev_e = n_pos, e_pos
+        if dn * dn + de * de > 1e-6:
+            g_inst = math.atan2(de, dn)
+            if self._gtrack is None:
+                self._gtrack = g_inst
+            else:
+                a = min(1.0, dt / max(1e-3, float(c.track_tau_s)))
+                d = ((g_inst - self._gtrack + math.pi) % (2.0 * math.pi)) - math.pi
+                self._gtrack = ((self._gtrack + a * d + math.pi) % (2.0 * math.pi)) - math.pi
+        g_des = math.atan2(-e_pos, max(200.0, float(c.track_aim_m)))
+        if self._gtrack is None:
+            return psi + g_des
+        corr = ((g_des - self._gtrack + math.pi) % (2.0 * math.pi)) - math.pi
+        lim = math.radians(abs(float(c.track_max_deg)))
+        corr = max(-lim, min(lim, float(c.track_gain) * corr))
+        return psi + corr
+
     def _assist_takeoff(self, act: List[float], si: Dict[str, Any]) -> List[float]:
         """Ограниченная PD-доводка поверх политики: удержание оси ВПП и крыльев.
 
@@ -374,12 +408,10 @@ class MissionPilot:
         phase = self.update_phase(n_pos, e_pos, float(si["h"]), float(si["psi"]), float(si["phi"]),
                                   float(si["ias"]), on_ground, vz=float(si.get("vz", 0.0)), agl=agl)
         rwy_rad = c.rwy_heading_deg * DEG
-        if phase != MissionPhase.CRUISE:
-            self.cross_int = 0.0
         if phase != self._trim_phase:
-            # Смена фазы — новый контур: интегральные триммеры начинают с нуля
-            # (в частности, сброс упреждения сноса при переходе на выравнивание).
+            # Смена фазы — новый контур: триммеры и оценка путевого угла с нуля.
             self.trim.reset()
+            self._reset_track()
             self._trim_phase = phase
 
         if phase == MissionPhase.TAKEOFF and self.takeoff is not None:
@@ -390,30 +422,20 @@ class MissionPilot:
             if phase == MissionPhase.GO_AROUND:
                 h_t, v_t, psi_t = c.rwy_elev_m + c.go_around_alt_m, 50.0, rwy_rad
             else:
-                # Выводим на точку входа в створ (-3500 м по N, ось E=0)
-                lead_n = -min(3500.0, max(500.0, -n_pos * 0.4))
-                psi_t = math.atan2(-e_pos, max(300.0, lead_n - n_pos)) + rwy_rad
+                psi_t = self._track_psi(n_pos, e_pos, float(si["psi"]))
                 h_t = c.rwy_elev_m + max(150.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN))
                 v_t = c.cruise_ias_ms
-                # Упреждение против установившегося сноса (интеграл бокового смещения)
-                ki = math.radians(c.xtrim_ki_deg)
-                if ki > 0.0:
-                    lim = math.radians(abs(c.xtrim_max_deg)) / ki
-                    self.cross_int = max(-lim, min(lim, self.cross_int + e_pos * c.trim_dt))
-                    psi_t -= ki * self.cross_int
             raw_act = self._goal_action(si, h_t, v_t, psi_t)
             if c.precision_trim:
                 # Убираем постоянное смещение политики (|ΔH| 6..10 м, |Δкурс| 2..4°).
                 hdg_err = ((psi_t - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
                 raw_act = self.trim.apply(raw_act, hdg_err, h_t - float(si["h"]))
         elif self.ils_policy is not None:
-            if phase == MissionPhase.ILS_APPROACH and c.ils_xtrim_ki_deg > 0.0:
-                ki = math.radians(c.ils_xtrim_ki_deg)
-                lim = math.radians(abs(c.ils_xtrim_max_deg)) / ki
-                self.ils_int = max(-lim, min(lim, self.ils_int + e_pos * c.trim_dt))
-                psi_ref = rwy_rad - ki * self.ils_int
+            if phase == MissionPhase.ILS_APPROACH and not on_ground:
+                # Заход: тот же контур удержания оси (IL-сеть сама держит смещение ~20 м)
+                psi_ref = self._track_psi(n_pos, e_pos, float(si["psi"]))
             else:
-                self.ils_int = 0.0
+                self._reset_track()
                 psi_ref = rwy_rad
             obs = build_ils_obs_scalar(si, n_pos, e_pos, rwy_rad, c.rwy_elev_m, c.approach_ias_ms,
                                        c.touchdown_ias_ms, on_ground, self.dev, psi_ref_rad=psi_ref)
