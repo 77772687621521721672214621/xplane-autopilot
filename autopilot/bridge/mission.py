@@ -108,6 +108,12 @@ class MissionConfig:
     #: Интеграл сдвигает задатчик курса против сноса (классический контур LOC).
     xtrim_ki_deg: float = 0.0012          # °/(м·с): 100 м сноса за 60 с -> ~7° упреждения
     xtrim_max_deg: float = 12.0           # ограничение упреждения (≈ ветер 9 м/с на 42 м/с)
+    #: То же упреждение, но в заходе ILS: подаётся как сдвиг задатчика курса в `hdg_err`.
+    #: Замер миссии (4800 м, lat 220, штиль): после передачи на 2600 м с e=-21 политика
+    #: ушла к e=+31 у торца и ушла на второй круг. Сбрасывается на выравнивании —
+    #: там самолёт должен выровняться по оси (de-crab).
+    ils_xtrim_ki_deg: float = 0.0022
+    ils_xtrim_max_deg: float = 10.0
 
 
 def compute_ils_geometry_scalar(n_pos: float, e_pos: float, h: float, rwy_elev: float = 0.0) -> Tuple[float, float, float, float, float]:
@@ -158,12 +164,19 @@ def build_ils_obs_scalar(
     v_touchdown: float,
     on_ground: bool,
     dev: torch.device,
+    psi_ref_rad: Optional[float] = None,
 ) -> torch.Tensor:
-    """Собирает 28-мерный вектор наблюдения для ILS-политики из словаря СИ-телеметрии."""
+    """Собирает 28-мерный вектор наблюдения для ILS-политики из словаря СИ-телеметрии.
+
+    `psi_ref_rad` — задатчик курса для признака `hdg_err` (по умолчанию ось ВПП).
+    Через него миссия подаёт упреждение против сноса (`ils_int`), не меняя саму сеть:
+    политика видит «курс не совпадает с задатчиком» и доворачивает.
+    """
     agl = max(0.0, _agl(si, rwy_elev_m))
     dist_tdz = TDZ_N_M - n_pos
     _, _, gs_err, loc_dot, gs_dot = compute_ils_geometry_scalar(n_pos, e_pos, float(si["h"]), rwy_elev_m)
-    hdg_err = ((rwy_hdg_rad - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
+    psi_ref = rwy_hdg_rad if psi_ref_rad is None else float(psi_ref_rad)
+    hdg_err = ((psi_ref - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
     in_flare = (not on_ground) and (agl <= 20.0)
     v_tgt = 0.0 if on_ground else (v_touchdown if in_flare else v_approach)
     ctrl = si["ctrl"]
@@ -230,6 +243,7 @@ class MissionPilot:
         self.prev_cmd = [0.0, 0.0, 0.0, 0.0]
         self.go_around_count = 0
         self.cross_int = 0.0            # ∫ e_pos dt, м·с (оценка бокового сноса)
+        self.ils_int = 0.0              # ∫ e_pos dt в заходе ILS (упреждение против сноса)
 
     def update_phase(self, n_pos: float, e_pos: float, h: float, psi: float, phi: float, ias: float,
                      on_ground: bool, vz: float = 0.0, agl: Optional[float] = None) -> MissionPhase:
@@ -261,8 +275,13 @@ class MissionPilot:
         if on_ground or (self.phase in (MissionPhase.ROLLOUT, MissionPhase.LANDED) and agl <= 1.0):
             self.phase = MissionPhase.LANDED if ias <= 5.0 else MissionPhase.ROLLOUT
         elif self.phase in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE):
-            # Проверка критериев ухода на второй круг при сильном отклонении в ближней зоне
-            if c.enable_go_around and agl < 90.0 and dist_thr < 1500.0 and (abs(loc_dot) > 1.45 or abs(gs_dot) > 1.45 or abs(phi / DEG) > 35.0):
+            # Проверка критериев ухода на второй круг при сильном отклонении в ближней зоне.
+            # Отклонение по глиссаде проверяем только ДО выравнивания: у торца h_gs
+            # падает к нулю, и нормальный «вывешенный» самолёт на 2-3 м выше глиссады
+            # даёт |gs_dot| > 1.45 при полной шкале 0.7°, то есть уход на второй круг
+            # прямо на выравнивании (замер: calm_far, GO_AROUND на n=+125, e=18.8 м).
+            gs_dev = abs(gs_dot) > 1.45 and self.phase == MissionPhase.ILS_APPROACH
+            if c.enable_go_around and agl < 90.0 and dist_thr < 1500.0 and (abs(loc_dot) > 1.45 or gs_dev or abs(phi / DEG) > 35.0):
                 self.phase = MissionPhase.GO_AROUND
                 self.go_around_count += 1
             elif agl <= 20.0:
@@ -373,7 +392,16 @@ class MissionPilot:
                 raw_act = self.trim.apply(raw_act, hdg_err, h_t - float(si["h"]))
         elif self.ils_policy is not None:
             self.trim.reset()
-            obs = build_ils_obs_scalar(si, n_pos, e_pos, rwy_rad, c.rwy_elev_m, c.approach_ias_ms, c.touchdown_ias_ms, on_ground, self.dev)
+            if phase == MissionPhase.ILS_APPROACH and c.ils_xtrim_ki_deg > 0.0:
+                ki = math.radians(c.ils_xtrim_ki_deg)
+                lim = math.radians(abs(c.ils_xtrim_max_deg)) / ki
+                self.ils_int = max(-lim, min(lim, self.ils_int + e_pos * c.trim_dt))
+                psi_ref = rwy_rad - ki * self.ils_int
+            else:
+                self.ils_int = 0.0
+                psi_ref = rwy_rad
+            obs = build_ils_obs_scalar(si, n_pos, e_pos, rwy_rad, c.rwy_elev_m, c.approach_ias_ms,
+                                       c.touchdown_ias_ms, on_ground, self.dev, psi_ref_rad=psi_ref)
             raw_act = self.ils_policy.get_deterministic_action(obs).cpu().tolist()
         elif fallback_pid_act is not None:
             self.trim.reset()
