@@ -447,7 +447,11 @@ class MissionPilot:
                 h_t, v_t, psi_t = c.rwy_elev_m + c.go_around_alt_m, 50.0, rwy_rad
             else:
                 psi_t = self._track_psi(n_pos, e_pos, float(si["psi"]))
-                h_t = c.rwy_elev_m + max(150.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN))
+                # Профиль высоты — по глиссаде (3°): к точке захвата ILS самолёт приходит
+                # НА глиссаде. Прежний пол 150 м держал самолёт на 40-65 м выше глиссады
+                # в ближней зоне (замер calm_far: h=150 при h_gs=85 на n=−1318) — ILS-сеть
+                # с такой ошибкой не справлялась и миссия уходила на второй круг.
+                h_t = c.rwy_elev_m + max(60.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN))
                 v_t = c.cruise_ias_ms
             raw_act = self._goal_action(si, h_t, v_t, psi_t)
             if c.precision_trim:
