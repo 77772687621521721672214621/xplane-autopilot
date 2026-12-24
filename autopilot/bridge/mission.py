@@ -145,8 +145,12 @@ class MissionConfig:
     #: при ki 0.0022). Смещение задатчика курса `psi_ref` на −k*e разворачивает сеть
     #: против сноса. Интеграл (ki) убирает остаток; П (kp) — быстрый отклик без
     #: накопления (у чистого интеграла был перелёт: ветер 0, ki 0.008 -> e=−18 м).
-    ils_xtrim_kp_deg: float = 0.0
-    ils_xtrim_ki_deg: float = 0.008
+    #: Замер `sweep_ils` (заход с 2600 м, порывы 0.8 м/с), касание (|e|, vz, курс):
+    #: kp 0.0/ki 0.008 — штиль e=−18..+8 (перелёт интеграла), ветер 5 e=+45..+64 (за кромкой);
+    #: kp 0.40/ki 0.004 — штиль (−1.3, −2.15, 0.3°), ветер 3 (13.1, −2.09, 2.4°),
+    #: ветер 5 (22.3, −2.02, 3.7°) — все три успешны.
+    ils_xtrim_kp_deg: float = 0.40
+    ils_xtrim_ki_deg: float = 0.004
     ils_xtrim_max_deg: float = 10.0
     #: Страховочная доводка выравнивания (аналог `takeoff_assist`): сеть касается с
     #: вертикальной скоростью -3.3 м/с при допуске -2.6 м/с (замер миссии 4800 м, штиль
@@ -159,6 +163,12 @@ class MissionConfig:
     flare_assist_max: float = 0.35
     flare_decrab_gain: float = 1.5
     flare_decrab_max: float = 0.45
+    #: Выравнивание носа по оси (de-crab) начинается НИЗКО: в заходе с боковым ветром
+    #: снос компенсируется углом упреждения, а снос носа на ось с 20 м даёт боковой
+    #: дрейф со скоростью ветра (замер: ветер 5 м/с, касание e=+22.3 м при e=+8.6 на
+    #: торце — +14 м за 10 с выравнивания). Рампа: с `from` (8 м) до `full` (3 м).
+    flare_decrab_from_agl_m: float = 8.0
+    flare_decrab_full_agl_m: float = 3.0
 
 
 def compute_ils_geometry_scalar(n_pos: float, e_pos: float, h: float, rwy_elev: float = 0.0) -> Tuple[float, float, float, float, float]:
@@ -512,7 +522,10 @@ class MissionPilot:
                 d_elev = max(-c.flare_assist_max, min(c.flare_assist_max,
                                                       c.flare_vz_gain * (c.flare_vz_target_ms - vz)))
                 hdg_err = ((rwy_rad - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
-                d_rud = max(-c.flare_decrab_max, min(c.flare_decrab_max, c.flare_decrab_gain * hdg_err))
+                agl = float(si["h"]) - c.rwy_elev_m
+                lo, hi = float(c.flare_decrab_full_agl_m), float(c.flare_decrab_from_agl_m)
+                w = 1.0 if hi <= lo else max(0.0, min(1.0, (hi - agl) / (hi - lo)))
+                d_rud = w * max(-c.flare_decrab_max, min(c.flare_decrab_max, c.flare_decrab_gain * hdg_err))
                 raw_act = list(raw_act)
                 raw_act[0] = max(-1.0, min(1.0, raw_act[0] + d_elev))
                 raw_act[2] = max(-1.0, min(1.0, raw_act[2] + d_rud))
