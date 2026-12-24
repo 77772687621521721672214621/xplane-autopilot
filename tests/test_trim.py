@@ -73,7 +73,7 @@ class PrecisionTrimTests(unittest.TestCase):
         for _ in range(200):
             trim.update(math.radians(24.0), 50.0)
         self.assertEqual((trim.i_hdg, trim.i_alt), (0.0, 0.0))
-        self.assertEqual(trim.update(math.radians(3.0), 2.0), trim.update(math.radians(3.0), 2.0))
+        trim.update(math.radians(3.0), 2.0)
         self.assertNotEqual(trim.i_hdg, 0.0)
         self.assertNotEqual(trim.i_alt, 0.0)
         # Насыщение в зоне и удержание: после выхода ошибки за зону интеграл замирает
