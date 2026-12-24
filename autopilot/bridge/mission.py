@@ -71,7 +71,13 @@ class MissionConfig:
     rwy_elev_m: float = 0.0
     capture_dist_m: float = 4500.0
     capture_loc_dot: float = 0.8
-    capture_hdg_deg: float = 45.0
+    #: Передача ILS-политике только когда самолёт уже почти на оси: ILS-сеть обучена
+    #: на |lat| <= 150 м (s2) и на дальности <= 3400 м (s3), а с латералью 130-140 м
+    #: на 4500 м она выходит из распределения и разбивается за 9 с (замер миссии:
+    #: `simulate_mission_trajectory` 4800 м / lat 220). Маршрутная (goal) политика
+    #: держит ось лучше, поэтому ждём |e_pos| <= capture_lat_m и доворот <= capture_hdg_deg.
+    capture_lat_m: float = 40.0
+    capture_hdg_deg: float = 25.0
     blend_steps: int = 20               # 0.8 с плавного кросс-блендинга при смене политики
     cruise_alt_m: float = 260.0
     cruise_ias_ms: float = 45.0
@@ -259,8 +265,9 @@ class MissionPilot:
             if agl >= c.go_around_alt_m - 25.0 and dist_thr > 1500.0 and abs(loc_dot) < c.capture_loc_dot:
                 self.phase = MissionPhase.ILS_APPROACH
         else:
-            # Перехват лучей ILS из маршрутного полёта
-            if -50.0 <= dist_thr <= c.capture_dist_m and abs(loc_dot) <= c.capture_loc_dot and hdg_err_deg <= c.capture_hdg_deg:
+            # Перехват лучей ILS из маршрутного полёта: только в зоне обучения ILS-политики
+            if (-50.0 <= dist_thr <= c.capture_dist_m and abs(loc_dot) <= c.capture_loc_dot
+                    and abs(e_pos) <= c.capture_lat_m and hdg_err_deg <= c.capture_hdg_deg):
                 self.phase = MissionPhase.ILS_APPROACH
 
         if self.phase != prev and (
