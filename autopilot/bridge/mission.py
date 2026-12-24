@@ -98,6 +98,13 @@ class MissionConfig:
     #: приборе это выглядит как «не доворачивает до заданного курса».
     precision_trim: bool = True
     trim_hdg_ki: float = 0.20
+    #: Курс тримим в первую очередь РУЛЁМ: в модели динамики (и в симе) курс меняется
+    #: от РН/скольжения, а элерон только кренит — сеть же на нулевой ошибке курса
+    #: выдаёт РН +0.14 (замер: равновесная ошибка курса −5.9° при цели 0°, крен +0.1°).
+    #: Интеграл по РН (ki 1.0, потолок 0.30) убирает смещение за ~15 с: замер — ошибка
+    #: курса 0.0°, увод по оси +10 м за 70 с (без трима +196 м).
+    trim_rud_ki: float = 1.0
+    trim_rud_max: float = 0.30
     trim_alt_ki: float = 0.0015
     trim_max: float = 0.12
     trim_dt: float = 0.04
@@ -247,8 +254,10 @@ class MissionPilot:
                         if takeoff_policy is not None else None)
         self.takeoff_engaged = False
         self.trim = PrecisionTrim(PrecisionTrimConfig(ki_hdg=self.cfg.trim_hdg_ki,
+                                                      ki_rud=self.cfg.trim_rud_ki,
                                                       ki_alt=self.cfg.trim_alt_ki,
                                                       max_hdg=self.cfg.trim_max,
+                                                      max_rud=self.cfg.trim_rud_max,
                                                       max_alt=self.cfg.trim_max,
                                                       dt=self.cfg.trim_dt,
                                                       band_hdg=math.radians(abs(self.cfg.trim_band_hdg_deg)),

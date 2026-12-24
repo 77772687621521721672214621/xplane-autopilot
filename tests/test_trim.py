@@ -9,38 +9,42 @@ class PrecisionTrimTests(unittest.TestCase):
     def test_zero_error_gives_zero_and_reset_clears(self):
         trim = PrecisionTrim()
         for _ in range(500):
-            d_elev, d_ail = trim.update(0.0, 0.0)
-        self.assertEqual((d_elev, d_ail), (0.0, 0.0))
+            self.assertEqual(trim.update(0.0, 0.0), (0.0, 0.0, 0.0))
         trim.update(0.1, 10.0)
         self.assertNotEqual(trim.i_hdg, 0.0)
         trim.reset()
-        self.assertEqual((trim.i_hdg, trim.i_alt), (0.0, 0.0))
+        self.assertEqual((trim.i_hdg, trim.i_alt, trim.i_rud), (0.0, 0.0, 0.0))
 
     def test_signs_follow_action_conventions(self):
-        # Курс меньше цели -> надо довернуть вправо -> положительный элерон
-        d_elev, d_ail = PrecisionTrim().update(math.radians(5.0), 0.0)
+        # Курс меньше цели -> надо довернуть вправо -> положительные элерон и РН
+        d_elev, d_ail, d_rud = PrecisionTrim().update(math.radians(5.0), 0.0)
         self.assertGreater(d_ail, 0.0)
+        self.assertGreater(d_rud, 0.0)
         self.assertEqual(d_elev, 0.0)
         # Высота ниже цели -> надо набрать -> положительный РВ (на себя)
-        d_elev, d_ail = PrecisionTrim().update(0.0, 8.0)
+        d_elev, d_ail, d_rud = PrecisionTrim().update(0.0, 8.0)
         self.assertGreater(d_elev, 0.0)
-        self.assertEqual(d_ail, 0.0)
+        self.assertEqual((d_ail, d_rud), (0.0, 0.0))
         # Ошибки обратного знака -> обратные добавки
-        d_elev, d_ail = PrecisionTrim().update(-math.radians(5.0), -8.0)
+        d_elev, d_ail, d_rud = PrecisionTrim().update(-math.radians(5.0), -8.0)
         self.assertLess(d_ail, 0.0)
+        self.assertLess(d_rud, 0.0)
         self.assertLess(d_elev, 0.0)
 
     def test_output_is_bounded_and_apply_clamps_action(self):
-        trim = PrecisionTrim(PrecisionTrimConfig(max_hdg=0.12, max_alt=0.10))
+        trim = PrecisionTrim(PrecisionTrimConfig(max_hdg=0.12, max_rud=0.30, max_alt=0.10))
         for _ in range(5000):
-            d_elev, d_ail = trim.update(math.radians(40.0), 200.0)
+            d_elev, d_ail, d_rud = trim.update(math.radians(40.0), 200.0)
         self.assertLessEqual(abs(d_ail), 0.12 + 1e-9)
+        self.assertLessEqual(abs(d_rud), 0.30 + 1e-9)
         self.assertLessEqual(abs(d_elev), 0.10 + 1e-9)
-        act = trim.apply([0.95, -0.95, 0.0, 0.5], math.radians(40.0), 200.0)
+        act = trim.apply([0.95, -0.95, -0.9, 0.5], math.radians(40.0), 200.0)
         self.assertLessEqual(act[0], 1.0)
         self.assertGreaterEqual(act[1], -1.0)
-        self.assertEqual(act[2], 0.0)
+        self.assertGreaterEqual(act[2], -1.0)
         self.assertEqual(act[3], 0.5)
+        # Газ не трогаем; РН добавляется только при ненулевой ошибке курса
+        self.assertEqual(trim.apply([0.0, 0.0, 0.0, 0.5], 0.0, 0.0)[2], 0.0)
 
     def test_closed_loop_removes_steady_state_offset(self):
         """Политика с постоянным смещением: без трима ошибка остаётся, с тримом -> ~0."""
@@ -55,7 +59,7 @@ class PrecisionTrimTests(unittest.TestCase):
                 # «политика»: пропорциональный контур с постоянным смещением -0.05
                 ail = max(-1.0, min(1.0, 2.0 * err - 0.05))
                 if use_trim:
-                    _, d_ail = trim.update(err, 0.0, dt)
+                    _, d_ail, _ = trim.update(err, 0.0, dt)
                     ail = max(-1.0, min(1.0, ail + d_ail))
                 psi += dt * 0.8 * ail                # простая модель: psi_dot ~ k * элерон
             return abs((psi_t - psi + math.pi) % (2.0 * math.pi) - math.pi)

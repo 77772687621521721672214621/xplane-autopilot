@@ -22,8 +22,10 @@ from typing import List, Optional, Sequence, Tuple
 @dataclass
 class PrecisionTrimConfig:
     ki_hdg: float = 0.20      # элерон на (рад * с) ошибки курса
+    ki_rud: float = 1.00      # руль направления на (рад * с) ошибки курса
     ki_alt: float = 0.0015    # РВ на (м * с) ошибки высоты
     max_hdg: float = 0.12     # потолок добавки к элерону
+    max_rud: float = 0.30     # потолок добавки к РН
     max_alt: float = 0.10     # потолок добавки к РВ
     dt: float = 0.04          # такт по умолчанию (25 Гц, как у политики)
     #: Зона интегрирования (anti-windup): при |ошибке| больше зоны интеграл не
@@ -36,19 +38,21 @@ class PrecisionTrimConfig:
 
 
 class PrecisionTrim:
-    """Два независимых интегратора: ошибка курса -> элерон, ошибка высоты -> РВ."""
+    """Интегральные триммеры: курс -> элерон и руль, высота -> РВ."""
 
     def __init__(self, cfg: Optional[PrecisionTrimConfig] = None) -> None:
         self.cfg = cfg if cfg is not None else PrecisionTrimConfig()
         self.i_hdg = 0.0
         self.i_alt = 0.0
+        self.i_rud = 0.0
 
     def reset(self) -> None:
         self.i_hdg = 0.0
         self.i_alt = 0.0
+        self.i_rud = 0.0
 
-    def update(self, hdg_err: float, alt_err: float, dt: Optional[float] = None) -> Tuple[float, float]:
-        """Возвращает (d_elev, d_ail) для заданных ошибок.
+    def update(self, hdg_err: float, alt_err: float, dt: Optional[float] = None) -> Tuple[float, float, float]:
+        """Возвращает (d_elev, d_ail, d_rud) для заданных ошибок.
 
         `hdg_err` = wrap(psi_target - psi) в радианах (плюс — надо довернуть вправо),
         `alt_err` = h_target - h в метрах (плюс — надо набрать высоту).
@@ -56,24 +60,29 @@ class PrecisionTrim:
         c = self.cfg
         step = float(c.dt if dt is None else dt)
         if step <= 0.0:
-            return 0.0, 0.0
-        if c.ki_hdg != 0.0:
+            return 0.0, 0.0, 0.0
+        in_band = c.band_hdg <= 0.0 or abs(float(hdg_err)) <= c.band_hdg
+        if c.ki_hdg != 0.0 and in_band:
             cap = abs(c.max_hdg / c.ki_hdg)
-            if c.band_hdg <= 0.0 or abs(float(hdg_err)) <= c.band_hdg:
-                self.i_hdg = max(-cap, min(cap, self.i_hdg + float(hdg_err) * step))
+            self.i_hdg = max(-cap, min(cap, self.i_hdg + float(hdg_err) * step))
+        if c.ki_rud != 0.0 and in_band:
+            cap = abs(c.max_rud / c.ki_rud)
+            self.i_rud = max(-cap, min(cap, self.i_rud + float(hdg_err) * step))
         if c.ki_alt != 0.0:
             cap = abs(c.max_alt / c.ki_alt)
             if c.band_alt <= 0.0 or abs(float(alt_err)) <= c.band_alt:
                 self.i_alt = max(-cap, min(cap, self.i_alt + float(alt_err) * step))
         d_ail = max(-abs(c.max_hdg), min(abs(c.max_hdg), c.ki_hdg * self.i_hdg))
+        d_rud = max(-abs(c.max_rud), min(abs(c.max_rud), c.ki_rud * self.i_rud))
         d_elev = max(-abs(c.max_alt), min(abs(c.max_alt), c.ki_alt * self.i_alt))
-        return d_elev, d_ail
+        return d_elev, d_ail, d_rud
 
     def apply(self, act: Sequence[float], hdg_err: float, alt_err: float,
               dt: Optional[float] = None) -> List[float]:
-        """Добавляет трим к команде политики (РВ и элерон), остальные каналы не трогает."""
-        d_elev, d_ail = self.update(hdg_err, alt_err, dt)
+        """Добавляет трим к команде политики (РВ, элерон, руль), газ не трогает."""
+        d_elev, d_ail, d_rud = self.update(hdg_err, alt_err, dt)
         out = [float(x) for x in act]
         out[0] = max(-1.0, min(1.0, out[0] + d_elev))
         out[1] = max(-1.0, min(1.0, out[1] + d_ail))
+        out[2] = max(-1.0, min(1.0, out[2] + d_rud))
         return out
