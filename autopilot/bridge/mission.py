@@ -123,8 +123,8 @@ class MissionConfig:
     flare_vz_target_ms: float = -0.7
     flare_vz_gain: float = 0.20
     flare_assist_max: float = 0.35
-    flare_decrab_gain: float = 0.8
-    flare_decrab_max: float = 0.30
+    flare_decrab_gain: float = 1.5
+    flare_decrab_max: float = 0.45
 
 
 def compute_ils_geometry_scalar(n_pos: float, e_pos: float, h: float, rwy_elev: float = 0.0) -> Tuple[float, float, float, float, float]:
@@ -494,6 +494,7 @@ def simulate_mission_trajectory(
     elev, ail, rud, thr, phases = [], [], [], [], []
 
     terminated, truncated, success = False, False, False
+    td_snapshot = (False, 0.0, 0.0, 0.0, 0.0)
     for step in range(env.cfg.max_episode_steps):
         tel = env.dyn.telemetry()
         s = env.dyn.state
@@ -534,9 +535,17 @@ def simulate_mission_trajectory(
             truncated = bool(trunc[0])
             if info["episode_ids"].numel():
                 success = bool(info["episode_success"][0].item() > 0.5)
+                if "episode_td_recorded" in info and bool(info["episode_td_recorded"][0].item()):
+                    td_snapshot = (True, float(info["episode_td_vz"][0]), float(info["episode_td_lat"][0]),
+                                   float(info["episode_td_dist"][0]), float(info["episode_td_hdg_deg"][0]))
             break
 
-    td_rec = bool(env.td_recorded[0].item())
+    td_rec = bool(env.td_recorded[0].item()) or td_snapshot[0]
+    if td_snapshot[0]:
+        _, td_vz, td_lat, td_dist, td_hdg = td_snapshot
+    else:
+        td_vz, td_lat, td_dist, td_hdg = (float(env.td_vz[0]), float(env.td_lat[0]),
+                                          float(env.td_dist_err[0]), float(env.td_hdg_deg[0]))
     return {
         "mode": "mission_ppo_ils" if (goal_net and ils_net) else ("mission_ppo_pid" if goal_net else "pid_ils"),
         "goal": {"dist_m": dist_m, "lat_m": lat_m, "hdg_deg": hdg_deg, "crosswind_ms": crosswind_ms, "perturbed": perturbed},
@@ -548,10 +557,10 @@ def simulate_mission_trajectory(
         "go_arounds": pilot.go_around_count,
         "touchdown": {
             "recorded": td_rec,
-            "vz_ms": round(float(env.td_vz[0]), 2) if td_rec else None,
-            "lat_err_m": round(float(env.td_lat[0]), 2) if td_rec else None,
-            "dist_err_m": round(float(env.td_dist_err[0]), 1) if td_rec else None,
-            "hdg_err_deg": round(float(env.td_hdg_deg[0]), 2) if td_rec else None,
+            "vz_ms": round(td_vz, 2) if td_rec else None,
+            "lat_err_m": round(td_lat, 2) if td_rec else None,
+            "dist_err_m": round(td_dist, 1) if td_rec else None,
+            "hdg_err_deg": round(td_hdg, 2) if td_rec else None,
         },
         "final_phase": phases[-1] if phases else "CRUISE",
         "final_ias_ms": ias_ms[-1] if ias_ms else 0.0,

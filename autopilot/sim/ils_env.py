@@ -273,6 +273,7 @@ class ILSFlightEnv(_VectorEnvBase):
 
         self._empty_f = torch.empty(0, device=dev, dtype=f32)
         self._empty_l = torch.empty(0, device=dev, dtype=torch.long)
+        self._empty_b = torch.empty(0, device=dev, dtype=torch.bool)
         self._zero_long_n = torch.zeros(n, device=dev, dtype=torch.long)
         self._zero_float_n = torch.zeros(n, device=dev, dtype=f32)
 
@@ -815,12 +816,21 @@ class ILSFlightEnv(_VectorEnvBase):
             info["episode_alt_err"] = gs_err.abs()
             info["episode_spd_err"] = (tel["ias"][ids] - self.v_t[ids]).abs()
             info["episode_hdg_err_deg"] = hdg_err.abs() / DEG
+            # Метрики касания отдаём в `info`: `_reset_idx` ниже обнуляет `td_*`, поэтому
+            # снаружи (миссия, веб-реплей) после `done` они уже недоступны.
+            info["episode_td_recorded"] = self.td_recorded[ids].clone()
+            info["episode_td_vz"] = self.td_vz[ids].clone()
+            info["episode_td_lat"] = self.td_lat[ids].clone()
+            info["episode_td_dist"] = self.td_dist_err[ids].clone()
+            info["episode_td_hdg_deg"] = self.td_hdg_deg[ids].clone()
             self._reset_idx(ids)
             obs = self._compute_observation(self.dyn.telemetry())
         else:
             info["episode_ids"] = self._empty_l
-            for k in ("episode_return", "episode_success", "episode_alt_err", "episode_spd_err", "episode_hdg_err_deg"):
+            for k in ("episode_return", "episode_success", "episode_alt_err", "episode_spd_err", "episode_hdg_err_deg",
+                      "episode_td_vz", "episode_td_lat", "episode_td_dist", "episode_td_hdg_deg"):
                 info[k] = self._empty_f
+            info["episode_td_recorded"] = self._empty_b
             info["episode_length"] = self._empty_l
             info["episode_stage"] = self._empty_l
         return obs, reward, terminated, truncated, info
