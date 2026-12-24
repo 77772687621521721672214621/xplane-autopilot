@@ -150,7 +150,7 @@ class ILSEnvTests(unittest.TestCase):
         pilot = MissionPilot(None, None)
         si = {"h": 220.0, "ias": 42.0, "vz": -2.0, "phi": 0.0, "theta": 0.0, "p": 0.0, "q": 0.0, "r": 0.0, "beta": 0.0, "psi": 0.0, "ctrl": [0, 0, 0, 0]}
         self.assertEqual(pilot.update_phase(-6000.0, 0.0, 300.0, 0.0, 0.0, 45.0, False), MissionPhase.CRUISE)
-        self.assertEqual(pilot.update_phase(-3000.0, 10.0, 175.0, 0.0, 0.0, 42.0, False), MissionPhase.ILS_APPROACH)
+        self.assertEqual(pilot.update_phase(-2500.0, 10.0, 175.0, 0.0, 0.0, 42.0, False), MissionPhase.ILS_APPROACH)
         self.assertEqual(pilot.update_phase(-100.0, 2.0, 15.0, 0.0, 0.0, 38.0, False), MissionPhase.FLARE)
         self.assertEqual(pilot.update_phase(400.0, 1.0, 0.0, 0.0, 0.0, 20.0, True), MissionPhase.ROLLOUT)
         self.assertEqual(pilot.update_phase(800.0, 1.0, 0.0, 0.0, 0.0, 4.0, True), MissionPhase.LANDED)

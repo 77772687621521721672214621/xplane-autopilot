@@ -69,7 +69,7 @@ class MissionPhase(str, Enum):
 class MissionConfig:
     rwy_heading_deg: float = 0.0
     rwy_elev_m: float = 0.0
-    capture_dist_m: float = 4500.0
+    capture_dist_m: float = 2600.0      # зона обучения ILS-политики (s1/s2: 1500..3400 м)
     capture_loc_dot: float = 0.8
     #: Передача ILS-политике только когда самолёт уже почти на оси: ILS-сеть обучена
     #: на |lat| <= 150 м (s2) и на дальности <= 3400 м (s3), а с латералью 130-140 м
@@ -101,6 +101,13 @@ class MissionConfig:
     trim_alt_ki: float = 0.0015
     trim_max: float = 0.12
     trim_dt: float = 0.04
+    #: Интеграл бокового смещения в маршрутной фазе (`e_pos`) — оценка сноса. Политика
+    #: маршрута не видит ветра и летит с нулевым углом упреждения: при боковом ветре
+    #: 5 м/с замер `simulate_mission_trajectory` (4800 м, lat 220) дал e = +56..+197 м
+    #: на всей трассе, самолёт прошёл над ВПП на 150 м в фазе CRUISE и не попал в створ.
+    #: Интеграл сдвигает задатчик курса против сноса (классический контур LOC).
+    xtrim_ki_deg: float = 0.0012          # °/(м·с): 100 м сноса за 60 с -> ~7° упреждения
+    xtrim_max_deg: float = 12.0           # ограничение упреждения (≈ ветер 9 м/с на 42 м/с)
 
 
 def compute_ils_geometry_scalar(n_pos: float, e_pos: float, h: float, rwy_elev: float = 0.0) -> Tuple[float, float, float, float, float]:
@@ -222,6 +229,7 @@ class MissionPilot:
         self.blend_left = 0
         self.prev_cmd = [0.0, 0.0, 0.0, 0.0]
         self.go_around_count = 0
+        self.cross_int = 0.0            # ∫ e_pos dt, м·с (оценка бокового сноса)
 
     def update_phase(self, n_pos: float, e_pos: float, h: float, psi: float, phi: float, ias: float,
                      on_ground: bool, vz: float = 0.0, agl: Optional[float] = None) -> MissionPhase:
@@ -335,6 +343,8 @@ class MissionPilot:
         phase = self.update_phase(n_pos, e_pos, float(si["h"]), float(si["psi"]), float(si["phi"]),
                                   float(si["ias"]), on_ground, vz=float(si.get("vz", 0.0)), agl=agl)
         rwy_rad = c.rwy_heading_deg * DEG
+        if phase != MissionPhase.CRUISE:
+            self.cross_int = 0.0
 
         if phase == MissionPhase.TAKEOFF and self.takeoff is not None:
             raw_act = self.takeoff.action(si, si["ctrl"])
@@ -350,6 +360,12 @@ class MissionPilot:
                 psi_t = math.atan2(-e_pos, max(300.0, lead_n - n_pos)) + rwy_rad
                 h_t = c.rwy_elev_m + max(150.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN))
                 v_t = c.cruise_ias_ms
+                # Упреждение против установившегося сноса (интеграл бокового смещения)
+                ki = math.radians(c.xtrim_ki_deg)
+                if ki > 0.0:
+                    lim = math.radians(abs(c.xtrim_max_deg)) / ki
+                    self.cross_int = max(-lim, min(lim, self.cross_int + e_pos * c.trim_dt))
+                    psi_t -= ki * self.cross_int
             raw_act = self._goal_action(si, h_t, v_t, psi_t)
             if c.precision_trim:
                 # Убираем постоянное смещение политики (|ΔH| 6..10 м, |Δкурс| 2..4°).
