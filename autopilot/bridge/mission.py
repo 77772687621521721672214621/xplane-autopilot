@@ -114,6 +114,17 @@ class MissionConfig:
     #: там самолёт должен выровняться по оси (de-crab).
     ils_xtrim_ki_deg: float = 0.0022
     ils_xtrim_max_deg: float = 10.0
+    #: Страховочная доводка выравнивания (аналог `takeoff_assist`): сеть касается с
+    #: вертикальной скоростью -3.3 м/с при допуске -2.6 м/с (замер миссии 4800 м, штиль
+    #: и ветер 3 м/с: vz=-3.30/-3.42 на h=1.6 м) и с ошибкой курса ~10° при допуске 12°.
+    #: Добавки ограничены `flare_assist_max`/`flare_decrab_max` — это не подмена
+    #: политики, а гашение «плюха» и выравнивание носа по оси (de-crab) рулём.
+    flare_assist: bool = True
+    flare_vz_target_ms: float = -0.7
+    flare_vz_gain: float = 0.20
+    flare_assist_max: float = 0.35
+    flare_decrab_gain: float = 0.8
+    flare_decrab_max: float = 0.30
 
 
 def compute_ils_geometry_scalar(n_pos: float, e_pos: float, h: float, rwy_elev: float = 0.0) -> Tuple[float, float, float, float, float]:
@@ -407,12 +418,22 @@ class MissionPilot:
             obs = build_ils_obs_scalar(si, n_pos, e_pos, rwy_rad, c.rwy_elev_m, c.approach_ias_ms,
                                        c.touchdown_ias_ms, on_ground, self.dev, psi_ref_rad=psi_ref)
             raw_act = self.ils_policy.get_deterministic_action(obs).cpu().tolist()
-            if c.precision_trim and not on_ground:
-                # Доводка курса до задатчика (в заходе — с упреждением сноса, на
-                # выравнивании — ось ВПП): сеть касается с ошибкой курса ~10° при
-                # допуске 12° и в миссии это давало «плохое касание» (e=+14, vz=-2.5).
+            if c.precision_trim and phase == MissionPhase.ILS_APPROACH and not on_ground:
+                # Доводка курса до задатчика (с упреждением сноса): сеть летит с
+                # остаточной ошибкой курса 3.5°. На выравнивании элерон не трогаем —
+                # интеграл там раскачивал крен (phi 21..23° на h=1.6 м), там работает
+                # рулевая доводка `flare_decrab` ниже.
                 hdg_err = ((psi_ref - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
                 raw_act = self.trim.apply(raw_act, hdg_err, 0.0)
+            if c.flare_assist and phase == MissionPhase.FLARE and not on_ground:
+                vz = float(si.get("vz", 0.0))
+                d_elev = max(-c.flare_assist_max, min(c.flare_assist_max,
+                                                      c.flare_vz_gain * (c.flare_vz_target_ms - vz)))
+                hdg_err = ((rwy_rad - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
+                d_rud = max(-c.flare_decrab_max, min(c.flare_decrab_max, c.flare_decrab_gain * hdg_err))
+                raw_act = list(raw_act)
+                raw_act[0] = max(-1.0, min(1.0, raw_act[0] + d_elev))
+                raw_act[2] = max(-1.0, min(1.0, raw_act[2] + d_rud))
         elif fallback_pid_act is not None:
             raw_act = list(fallback_pid_act)
         else:
