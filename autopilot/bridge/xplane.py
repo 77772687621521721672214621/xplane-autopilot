@@ -81,6 +81,11 @@ DATAREFS: Tuple[Tuple[str, str], ...] = (
     ("sim/flightmodel/position/local_x", "local_x"),             # Восток (+), м
     ("sim/flightmodel/position/local_z", "local_z"),             # Юг (+ => North = -local_z), м
     ("sim/flightmodel/position/y_agl", "agl_m"),                 # м AGL: реальная высота над землёй
+    # Координаты WGS84: по ним миссия пересчитывает себя в систему ВПП из справочника
+    # `apt.dat` (ось/порог/высота берутся из X-Plane, а не вводятся руками). В XPC
+    # dataref типа double приходит как float32 — на широте 56° это ±0.2 м, достаточно.
+    ("sim/flightmodel/position/latitude", "lat"),                # градусы WGS84
+    ("sim/flightmodel/position/longitude", "lon"),               # градусы WGS84
 )
 
 
@@ -209,6 +214,14 @@ def xplane_raw_to_si(raw: Dict[str, float]) -> Dict[str, float]:
         # Высота над землёй из X-Plane (`y_agl`) точнее, чем MSL минус угаданная
         # пользователем высота ВПП. В симуляторе датчика нет — ключа просто не будет.
         si["agl"] = float(raw["agl_m"])
+    if "lat" in raw and "lon" in raw:
+        si["lat"] = float(raw["lat"])
+        si["lon"] = float(raw["lon"])
+    if "mag_psi_deg" in raw and "psi_deg" in raw:
+        # Магнитное склонение ровно как его понимает X-Plane: `магнитный = истинный + decl`
+        # (на Урале decl ≈ +14.5°). Нужно, чтобы курс оси из `apt.dat` (истинный)
+        # перевести в магнитный для задатчиков и наблюдений политик.
+        si["decl"] = _wrap((float(raw["mag_psi_deg"]) - float(raw["psi_deg"])) * DEG)
     return si
 
 
@@ -386,6 +399,12 @@ class XPlaneUDPClient:
                                    max(-1.0, min(1.0, RUDDER_SIGN * float(rud)))), self.addr)
         self.sock.sendto(pack_dref("sim/flightmodel/engine/ENGN_thro[0]", thr_01), self.addr)
 
+    def set_brakes(self, ratio: float) -> None:
+        """Колёсные тормоза 0..1 (то же, что педаль тормоза): `l/r_brake_add`."""
+        v = max(0.0, min(1.0, float(ratio)))
+        for path in ("sim/flightmodel/controls/l_brake_add", "sim/flightmodel/controls/r_brake_add"):
+            self.sock.sendto(pack_dref(path, v), self.addr)
+
     def close(self) -> None:
         try:
             self.set_override(False)
@@ -458,6 +477,12 @@ class XPlaneConnectClient:
             ("sim/joystick/yoke_heading_ratio", (max(-1.0, min(1.0, RUDDER_SIGN * float(rud))),)),
             (XPC_THROTTLE_DREF, (thr_01,)),
         ])
+
+    def set_brakes(self, ratio: float) -> None:
+        """Колёсные тормоза 0..1 (то же, что педаль тормоза): `l/r_brake_add`."""
+        v = max(0.0, min(1.0, float(ratio)))
+        self._write([("sim/flightmodel/controls/l_brake_add", (v,)),
+                     ("sim/flightmodel/controls/r_brake_add", (v,))])
 
     def close(self) -> None:
         if self._override:

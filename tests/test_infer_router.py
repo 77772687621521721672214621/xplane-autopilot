@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,86 +80,121 @@ class StartCommandTests(unittest.TestCase):
             _touch(root / infer._MODEL_ROLES[role])
         return infer.InferApp(root)
 
-    def test_default_mode_goes_to_bridge_with_cruise(self):
+    def test_start_launches_one_mission_process_with_control_file(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(infer.subprocess, "Popen", _FakeProc):
             app = self._app(tmp)
-            res = app.start({"alt": 1000, "ias": 55, "hdg": 67})
-            self.assertTrue(res["ok"], res)
-            self.assertIn(" bridge ", f" {app.cmd} ")
-            self.assertIn("--checkpoint models/cruise.pt", app.cmd)
-            self.assertNotIn("--ils-checkpoint", app.cmd)
-            self.assertIn("--control", app.cmd)
-
-    def test_takeoff_passes_all_three_models_and_rwy_geometry(self):
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(infer.subprocess, "Popen", _FakeProc):
-            app = self._app(tmp)
-            res = app.start({"mode": "takeoff", "rwy_hdg": 265, "rwy_elev": 12})
+            res = app.start({"action": "takeoff", "alt": 1000, "ias": 46, "rwy": "usss/26r"})
             self.assertTrue(res["ok"], res)
             self.assertIn(" mission ", f" {app.cmd} ")
+            self.assertIn("--xplane", app.cmd)
+            self.assertIn("--control", app.cmd)
+            self.assertIn("--control-file", app.cmd)
             self.assertIn("--goal-checkpoint models/cruise.pt", app.cmd)
             self.assertIn("--ils-checkpoint models/ils_landing.pt", app.cmd)
             self.assertIn("--takeoff-checkpoint models/takeoff.pt", app.cmd)
-            self.assertIn("--rwy-hdg 265.0", app.cmd)
-            self.assertIn("--rwy-elev 12.0", app.cmd)
-            self.assertIn("--xplane", app.cmd)
-            self.assertIn("--control", app.cmd)
-            self.assertNotIn("--dist", app.cmd)
-
-    def test_xplane_mission_gets_rwy_axis_and_no_sim_scenario(self):
-        """Регрессия: в `control`/`shadow` ось ILS и порог раньше оставались 0° / 0 м."""
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(infer.subprocess, "Popen", _FakeProc):
-            app = self._app(tmp)
-            res = app.start({"mode": "control", "rwy_hdg": 90, "rwy_elev": 12,
-                             "dist": 4800, "lat": 220, "crosswind": 3})
-            self.assertTrue(res["ok"], res)
-            self.assertIn("--rwy-hdg 90.0", app.cmd)
-            self.assertIn("--rwy-elev 12.0", app.cmd)
+            self.assertIn("--rwy USSS/26R", app.cmd)
+            self.assertNotIn("--rwy-hdg", app.cmd)      # курс/высота ВПП не вводятся руками
+            self.assertNotIn("--rwy-elev", app.cmd)
             self.assertNotIn("--dist", app.cmd)
             self.assertNotIn("--crosswind", app.cmd)
-            self.assertNotIn("--takeoff-checkpoint", app.cmd)
+            # control-файл создан и содержит первую команду
+            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
+            self.assertEqual(ctrl["action"], "takeoff")
+            self.assertEqual(ctrl["seq"], 1)
+            self.assertIsNone(ctrl["hdg"])               # после отрыва курс — ось ВПП
+            self.assertEqual(ctrl["alt"], 1000.0)
 
-    def test_sim_mode_uses_scenario_not_xplane(self):
+    def test_no_rwy_flag_means_auto_runway_from_xplane(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(infer.subprocess, "Popen", _FakeProc):
             app = self._app(tmp)
-            res = app.start({"mode": "sim", "dist": 4800, "lat": 220, "hdg": -25, "crosswind": 3})
+            res = app.start({"action": "fly", "alt": 900, "ias": 48, "hdg": 270})
             self.assertTrue(res["ok"], res)
-            self.assertNotIn("--xplane", app.cmd)
-            self.assertIn("--dist 4800.0", app.cmd)
-            self.assertIn("--lat 220.0", app.cmd)
-            self.assertIn("--hdg -25.0", app.cmd)
-            self.assertIn("--crosswind 3.0", app.cmd)
-            self.assertNotIn("--rwy-hdg", app.cmd)
+            self.assertNotIn("--rwy ", app.cmd)
+            self.assertIn("--xpc-port 49009", app.cmd)
+            self.assertIn("--transport xpc", app.cmd)
 
-    def test_missing_model_for_mode_is_rejected(self):
+    def test_sim_and_shadow_modes_are_gone(self):
+        """В пульте больше нет «миссий/симулятора»: только 4 команды X-Plane-пилота."""
+        self.assertEqual(set(infer._ACTIONS), {"takeoff", "fly", "land", "route"})
+        self.assertFalse(hasattr(infer, "_MODES"))
+        self.assertFalse(hasattr(infer, "_MODE_ROLES"))
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(infer.subprocess, "Popen", _FakeProc):
+            app = self._app(tmp)
+            res = app.start({"mode": "sim", "action": "sim"})
+            self.assertFalse(res["ok"])
+            self.assertIn("sim", res["error"])
+
+    def test_missing_models_are_rejected_with_readable_error(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(infer.subprocess, "Popen", _FakeProc):
             app = self._app(tmp, roles=("goal",))
-            res = app.start({"mode": "control"})
-            self.assertFalse(res["ok"])
-            self.assertIn("models/ils_landing.pt", res["error"])
-            res = app.start({"mode": "takeoff"})
+            res = app.start({"action": "land"})
             self.assertFalse(res["ok"])
             self.assertIn("models/ils_landing.pt", res["error"])
             self.assertIn("models/takeoff.pt", res["error"])
-            # без единой модели не запустится даже полёт по задатчикам
         with tempfile.TemporaryDirectory() as empty, \
                 mock.patch.object(infer.subprocess, "Popen", _FakeProc):
-            res = infer.InferApp(Path(empty)).start({"mode": "goal_control"})
+            res = infer.InferApp(Path(empty)).start({"action": "fly"})
             self.assertFalse(res["ok"])
             self.assertIn("models/cruise.pt", res["error"])
 
-    def test_status_reports_defaults(self):
+    def test_status_reports_control_and_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = self._app(tmp)
             st = app.status()
             self.assertFalse(st["running"])
             self.assertEqual(st["defaults"]["goal"], "models/cruise.pt")
             self.assertEqual(st["checkpoints"]["takeoff"], ["models/takeoff.pt"])
+            self.assertIn("control", st)
+            self.assertEqual(st["targets"]["alt"], 1000.0)
 
+    def test_action_command_increments_seq_and_writes_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._app(tmp)
+            res = app.action({"action": "land"})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["seq"], 1)
+            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
+            self.assertEqual(ctrl["action"], "land")
+            res2 = app.action({"action": "fly", "alt": 700, "ias": 44, "hdg": 90})
+            self.assertEqual(res2["seq"], 2)
+            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
+            self.assertEqual(ctrl["action"], "fly")
+            self.assertEqual((ctrl["alt"], ctrl["ias"], ctrl["hdg"]), (700.0, 44.0, 90.0))
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_targets_update_does_not_bump_seq(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._app(tmp)
+            app.action({"action": "fly", "alt": 700})
+            res = app.set_targets({"alt": 750, "ias": 47})
+            self.assertTrue(res["ok"], res)
+            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
+            self.assertEqual(ctrl["seq"], 1)             # новой команды не было
+            self.assertEqual((ctrl["alt"], ctrl["ias"]), (750.0, 47.0))
+
+    def test_route_parsing_from_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._app(tmp)
+            res = app.action({"action": "route",
+                              "route": "56.7447, 60.7412, 600, 46\n# комментарий\n56.7300 60.7000"})
+            self.assertTrue(res["ok"], res)
+            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
+            self.assertEqual(ctrl["route"], [[56.7447, 60.7412, 600.0, 46.0], [56.73, 60.70]])
+            self.assertEqual(ctrl["action"], "route")
+            bad = app.action({"action": "route", "route": "56.7447"})
+            self.assertFalse(bad["ok"])
+            self.assertIn("широта", bad["error"])
+            empty = app.action({"action": "route", "route": "  \n "})
+            self.assertFalse(empty["ok"])
+            self.assertIn("пуст", empty["error"])
+
+    def test_unknown_action_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._app(tmp)
+            res = app.action({"action": "selfdestruct"})
+            self.assertFalse(res["ok"])
+            self.assertIn("selfdestruct", res["error"])
+

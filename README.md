@@ -46,13 +46,15 @@ python -m autopilot sim     # Быстрый дымовой тест физик�
 ### 3. Запуск пульта инференса (полёт в X-Plane) и обучения
 
 ```bash
-# Пульт полёта в X-Plane (локально на ПК, http://127.0.0.1:1489)
+# Пульт «Пилот» в X-Plane (локально на ПК, http://127.0.0.1:1489):
+# кнопки Взлёт / Лететь / Посадить / Стоп, полоса берётся из X-Plane сама
 python -m autopilot infer
 
-# Полная миссия в X-Plane 11 одной командой (взлёт -> маршрут -> ILS -> посадка)
+# Взлёт с ВПП одной командой (полоса — по координатам из apt.dat; можно --rwy USSS/26R)
 python -m autopilot mission --goal-checkpoint models/cruise.pt \
   --ils-checkpoint models/ils_landing.pt --takeoff-checkpoint models/takeoff.pt \
-  --rwy-hdg 265 --rwy-elev 545 --xplane --control --transport xpc --xpc-port 49009
+  --xplane --control --transport xpc --xpc-port 49009 \
+  --action takeoff --alt 800 --ias 46
 
 # Веб-пульт обучения (на сервере с GPU, http://127.0.0.1:8080)
 python -m autopilot web --host 0.0.0.0 --port 8080
@@ -63,7 +65,8 @@ python -m autopilot tui
 
 Готовые финальные модели — ровно три, в `models/`: `takeoff.pt` (взлёт), `cruise.pt` (маршрут
 по задатчикам ALT/IAS/HDG), `ils_landing.pt` (заход, выравнивание, касание). Пульт `infer`
-подставляет их по умолчанию и не запускает режим, если нужной модели не хватает.
+подставляет их по умолчанию и не запускает полёт, если нужной модели не хватает.
+Полосу пилот находит сам: `apt.dat` X-Plane + координаты самолёта (`autopilot/bridge/runways.py`).
 Подробная инструкция по запуску — [docs/RUN_INFERENCE_RU.md](docs/RUN_INFERENCE_RU.md).
 
 ---
@@ -76,7 +79,7 @@ python -m autopilot tui
 |---|---|
 | `tui` | Консольный интерфейс (по умолчанию) |
 | `web` | Веб-пульт управления обучением |
-| `infer` | Локальный пульт полёта в X-Plane (`http://127.0.0.1:1489`) с живыми задатчиками |
+| `infer` | Пульт «Пилот» в X-Plane (`http://127.0.0.1:1489`): Взлёт / Лететь / Посадить / Стоп, маршрут по точкам |
 | `fly` | Быстрый полёт в штатном симуляторе (без X-Plane) |
 | `train` | Обучение PPO без UI (`python -m autopilot train -h` для списка флагов) |
 | `eval` | Оценка чекпоинта на наборе целевых сценариев |

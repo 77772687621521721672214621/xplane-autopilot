@@ -27,6 +27,13 @@ from ..check import configure_fp32_eager
 from ..rl.benchmark import PIDILSPilot
 from ..rl.policy import ActorCriticNet
 from ..rl.takeoff_pilot import TakeoffPilot, TakeoffPilotConfig
+from .runways import (
+    RunwayEnd,
+    RunwayFrame,
+    approach_end,
+    find_runway,
+    nearest_runway,
+)
 from .trim import PrecisionTrim, PrecisionTrimConfig
 from ..sim.dynamics import DEG, I_E, I_H, I_N, I_PHI, I_PSI, I_THETA, I_U
 from ..sim.goal_env import GoalEnvConfig, build_goal_observation, wrap_pi
@@ -58,6 +65,8 @@ from .xplane import (
 class MissionPhase(str, Enum):
     TAKEOFF = "TAKEOFF"
     CRUISE = "CRUISE"
+    #: Переход «прямо на точку»: точка входа в створ («Посадить») или точки маршрута.
+    TRANSIT = "TRANSIT"
     ILS_APPROACH = "ILS_APPROACH"
     FLARE = "FLARE"
     ROLLOUT = "ROLLOUT"
@@ -173,6 +182,29 @@ class MissionConfig:
     #: торце — +14 м за 10 с выравнивания). Рампа: с `from` (8 м) до `full` (3 м).
     flare_decrab_from_agl_m: float = 8.0
     flare_decrab_full_agl_m: float = 3.0
+    #: --- Пороги аварийного конверта (AGL, не MSL) ---
+    #: Взлётная политика набирает 120 м AGL на IAS 29 м/с, а в маршруте стоял порог 30 м/с:
+    #: живой тест 2026-12-25 — «near stall IAS 29.0 m/s» сразу после передачи, override снят
+    #: на 120 м и самолёт остался без пилота. C172 в чистой конфигурации сваливается на
+    #: ~24.7 м/с, поэтому 22 м/с — нижняя граница, а не 30.
+    min_ias_cruise: float = 22.0
+    #: Минимальная высота НАД ЗЕМЛЁЙ в маршруте/переходе (раньше было 50 м MSL — на
+    #: аэродроме, стоящем на 220 м, это ничего не проверяло).
+    min_agl_cruise: float = 30.0
+    #: Пол высоты для задатчика: h_t >= (земля под самолётом + запас). Без него вторая
+    #: попытка взлёта с `--rwy-elev 0` вела самолёт к 60 м MSL при полосе на 220 м.
+    terrain_clearance_m: float = 60.0
+    #: --- Заход «из любого места» (кнопка «Посадить») ---
+    gate_dist_m: float = 5500.0          # точка входа в створ: столько метров до торца по оси
+    gate_above_m: float = 20.0           # насколько выше профиля оси приходим в точку входа
+    gate_capture_m: float = 600.0        # «пришли в точку» — в пределах стольких метров
+    gate_extend_m: float = 3000.0        # «удлинить заход», если пришли слишком высоко
+    #: --- Пробег (ROLLOUT): вместо ILS-сети — газ в idle, ось держим рулём ---
+    rollout_rud_kp: float = 0.5
+    rollout_rud_kd: float = 0.5
+    rollout_rud_max: float = 0.30
+    #: Тормозить колёсами (X-Plane, dataref `l/r_brake_add`), когда IAS ниже порога.
+    rollout_brake_below_ms: float = 12.0
 
 
 def compute_ils_geometry_scalar(n_pos: float, e_pos: float, h: float, rwy_elev: float = 0.0) -> Tuple[float, float, float, float, float]:
@@ -195,22 +227,29 @@ def _agl(si: Dict[str, Any], rwy_elev_m: float) -> float:
     return float(si["h"]) - float(rwy_elev_m)
 
 
-def safety_limits(phase: MissionPhase, on_ground: bool
-                  ) -> Tuple[Optional[float], Optional[float]]:
-    """Пороги аварийного конверта (min_h, min_ias) для фазы.
+def safety_limits(phase: MissionPhase, on_ground: bool,
+                  cfg: Optional["MissionConfig"] = None) -> Tuple[Optional[float], Optional[float]]:
+    """Пороги аварийного конверта: (min_agl, min_ias). Высота — НАД ЗЕМЛЁЙ, не MSL.
 
     На земле проверки «малая высота» и «сваливание» неприменимы: IAS на стоянке ~0 и
     при ветре бывает отрицательным (в Балаnдино было -10.8 м/с), а высота равна высоте
     аэродрома. Раньше конверт срабатывал сразу после «Старта» на ВПП
     («near stall IAS -10.8 m/s») и выключал override до начала разбега.
+
+    Раньше здесь были «min_h = 50 м MSL» и «min_ias = 30 м/с»:
+      * MSL-высота ничего не значит на аэродроме, который сам стоит на 220 м;
+      * порог 30 м/с срабатывал сразу после передачи от взлётной политики (она набирает
+        120 м AGL на IAS 29 м/с): живой тест 2026-12-25 — взлёт отработал, а на 120 м
+        «near stall IAS 29.0 m/s» снял override и самолёт остался без пилота.
     """
+    c = cfg if cfg is not None else MissionConfig()
     if on_ground:
         return None, None
     if phase == MissionPhase.TAKEOFF:
         return None, 12.0
     if phase in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE, MissionPhase.ROLLOUT, MissionPhase.LANDED):
         return -5.0, 30.0
-    return 50.0, 30.0
+    return float(c.min_agl_cruise), float(c.min_ias_cruise)
 
 
 def build_ils_obs_scalar(
@@ -310,6 +349,132 @@ class MissionPilot:
         self._prev_n: Optional[float] = None
         self._prev_e: Optional[float] = None
         self._gtrack: Optional[float] = None
+        # --- Операторский контур («Пилот» на пульте `autopilot infer`) ---
+        #: Задатчики «Лететь»: высота MSL, скорость м/с, курс °магнитный.
+        self.targets: Optional[Dict[str, float]] = None
+        #: Очередь точек маршрута (n, e, h MSL, ias) — «прямо на точку» по очереди.
+        self.route: List[Tuple[float, float, float, float]] = []
+        #: Текущая цель перехода: точка входа в створ или точка маршрута.
+        self._transit: Optional[Tuple[float, float, float, float]] = None
+        #: Оператор нажал «Посадить»: после перехода идём по оси, ловим ILS и садимся.
+        self.landing: bool = False
+        self._extend_count: int = 0
+
+    # ------------------------------------------------------------------ пульт «Пилот»
+    def set_runway(self, hdg_mag_deg: float, elev_m: float) -> None:
+        """Полоса стала известна (справочник `apt.dat` или сам X-Plane): ось/порог для всех политик."""
+        self.cfg.rwy_heading_deg = float(hdg_mag_deg)
+        self.cfg.rwy_elev_m = float(elev_m)
+        if self.takeoff is not None:
+            self.takeoff.cfg.rwy_heading_deg = float(hdg_mag_deg)
+            self.takeoff.cfg.rwy_elev_m = float(elev_m)
+
+    def arm_takeoff(self) -> None:
+        """Кнопка «Взлёт»: снова разрешаем политике взлёта включиться на ВПП."""
+        self.takeoff_engaged = False
+        self._transit = None
+        self.route = []
+        self.landing = False
+        self._extend_count = 0
+        if self.phase != MissionPhase.TAKEOFF:
+            self.phase = MissionPhase.CRUISE
+            self.blend_left = self.cfg.blend_steps
+
+    def set_targets(self, alt_m: Optional[float], ias_ms: Optional[float],
+                    hdg_deg: Optional[float], switch: bool = True) -> None:
+        """Задатчики «Лететь» (высота MSL / скорость м/с / курс °магнитный).
+
+        `switch=True` — нажали «Лететь» (фаза CRUISE, маршрут/заход сбрасываются);
+        `switch=False` — просто обновляем числа на лету (подкрутили ALT в полёте).
+        """
+        t = dict(self.targets or {})
+        if alt_m is not None:
+            t["alt"] = float(alt_m)
+        if ias_ms is not None:
+            t["ias"] = float(ias_ms)
+        if hdg_deg is not None:
+            t["hdg"] = float(hdg_deg)
+        self.targets = t or None
+        if not switch or self.targets is None:
+            return
+        if self.phase in (MissionPhase.TAKEOFF, MissionPhase.ILS_APPROACH, MissionPhase.FLARE,
+                          MissionPhase.ROLLOUT, MissionPhase.LANDED, MissionPhase.GO_AROUND):
+            return
+        self.route = []
+        self._transit = None
+        self.landing = False
+        self._extend_count = 0
+        self.phase = MissionPhase.CRUISE
+        self.blend_left = self.cfg.blend_steps
+
+    def set_route(self, points: List[Tuple[float, float, float, float]]) -> None:
+        """Маршрут по точкам (n, e, высота MSL, IAS): летим «прямо на точку» по очереди."""
+        self.route = [(float(p[0]), float(p[1]), float(p[2]), float(p[3])) for p in points]
+        self.landing = False
+        self._extend_count = 0
+        if not self.route:
+            return
+        self._transit = self.route.pop(0)
+        if self.phase not in (MissionPhase.TAKEOFF, MissionPhase.ILS_APPROACH, MissionPhase.FLARE,
+                              MissionPhase.ROLLOUT, MissionPhase.LANDED):
+            self.phase = MissionPhase.TRANSIT
+            self.blend_left = self.cfg.blend_steps
+
+    def request_landing(self) -> None:
+        """Кнопка «Посадить»: переход на точку входа в створ -> ось/глиссада -> ILS -> посадка."""
+        self.landing = True
+        self.route = []
+        self.targets = None
+        self._extend_count = 0
+        self._transit = self._gate_target()
+        if self.phase not in (MissionPhase.TAKEOFF, MissionPhase.ILS_APPROACH, MissionPhase.FLARE,
+                              MissionPhase.ROLLOUT, MissionPhase.LANDED):
+            self.phase = MissionPhase.TRANSIT
+            self.blend_left = self.cfg.blend_steps
+
+    def _gate_target(self) -> Tuple[float, float, float, float]:
+        """Точка входа в створ: `gate_dist_m` до торца по оси, чуть выше профиля оси."""
+        c = self.cfg
+        n_g = -abs(float(c.gate_dist_m))
+        h_axis = c.rwy_elev_m + max(60.0, min(c.cruise_alt_m, (TDZ_N_M - n_g) * GS_TAN))
+        return (n_g, 0.0, h_axis + float(c.gate_above_m), float(c.cruise_ias_ms))
+
+    def _terrain_floor(self, si: Dict[str, Any], h_t: float) -> float:
+        """Пол высоты: не ниже (земля под самолётом + запас). В X-Plane земля = h − y_agl,
+        в симуляторе — высота ВПП. Без него попытка взлёта с `--rwy-elev 0` вела самолёт
+        к 60 м MSL при полосе на 220 м, и он спокойно сел в поле."""
+        agl = _agl(si, self.cfg.rwy_elev_m)
+        floor = float(si["h"]) - agl + float(self.cfg.terrain_clearance_m)
+        return max(float(h_t), floor)
+
+    def _update_transit(self, n_pos: float, e_pos: float, h: float) -> None:
+        """Пришли в точку перехода: следующая точка маршрута, точка входа или «на полку»."""
+        c = self.cfg
+        if self._transit is None:
+            self.phase = MissionPhase.CRUISE
+            return
+        n_t, e_t, _h_t, _v_t = self._transit
+        if math.hypot(n_t - n_pos, e_t - e_pos) > float(c.gate_capture_m):
+            return
+        if self.route:
+            self._transit = self.route.pop(0)
+            return
+        if self.landing:
+            # Пришли к точке входа. Если самолёт сильно выше профиля оси — уходим дальше
+            # по оси («на полку») и возвращаемся: иначе глиссаду срежем сверху.
+            h_axis = c.rwy_elev_m + max(60.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN))
+            if h > h_axis + 120.0 and self._extend_count < 2:
+                self._extend_count += 1
+                n_far = n_t - abs(float(c.gate_extend_m))
+                h_far = c.rwy_elev_m + max(60.0, min(c.cruise_alt_m, (TDZ_N_M - n_far) * GS_TAN))
+                self._transit = (n_far, 0.0, h_far, float(c.cruise_ias_ms))
+                return
+            self._extend_count = 0
+            self._transit = None
+            self.phase = MissionPhase.CRUISE        # дальше — профиль оси и захват ILS
+            return
+        self._transit = None
+        self.phase = MissionPhase.CRUISE
 
     def update_phase(self, n_pos: float, e_pos: float, h: float, psi: float, phi: float, ias: float,
                      on_ground: bool, vz: float = 0.0, agl: Optional[float] = None) -> MissionPhase:
@@ -355,17 +520,32 @@ class MissionPilot:
             else:
                 self.phase = MissionPhase.ILS_APPROACH
         elif self.phase == MissionPhase.GO_AROUND:
-            if agl >= c.go_around_alt_m - 25.0 and dist_thr > 1500.0 and abs(loc_dot) < c.capture_loc_dot:
+            if self.landing and agl >= c.go_around_alt_m - 25.0:
+                # Уход на второй круг по кнопке «Посадить»: не зависаем в наборе по оси
+                # (прежнее условие `dist_thr > 1500` после пролёта торца недостижимо —
+                # dist_thr отрицателен), а заново идём на точку входа в створ.
+                self._transit = self._gate_target()
+                self.phase = MissionPhase.TRANSIT
+            elif agl >= c.go_around_alt_m - 25.0 and dist_thr > 1500.0 and abs(loc_dot) < c.capture_loc_dot:
                 self.phase = MissionPhase.ILS_APPROACH
         else:
             # Перехват лучей ILS из маршрутного полёта: только в зоне обучения ILS-политики
             if (-50.0 <= dist_thr <= c.capture_dist_m and abs(loc_dot) <= c.capture_loc_dot
                     and abs(e_pos) <= c.capture_lat_m and hdg_err_deg <= c.capture_hdg_deg):
                 self.phase = MissionPhase.ILS_APPROACH
+            elif self.phase == MissionPhase.TRANSIT:
+                self._update_transit(n_pos, e_pos, h)
+            elif self.landing and self.phase == MissionPhase.CRUISE and self.targets is None:
+                # Промах: прошли торец, а ILS так и не захватили — снова на точку входа.
+                if dist_thr < -200.0:
+                    self._transit = self._gate_target()
+                    self.phase = MissionPhase.TRANSIT
 
         if self.phase != prev and (
-            (prev in (MissionPhase.CRUISE, MissionPhase.GO_AROUND) and self.phase == MissionPhase.ILS_APPROACH)
+            (prev in (MissionPhase.CRUISE, MissionPhase.TRANSIT, MissionPhase.GO_AROUND)
+             and self.phase == MissionPhase.ILS_APPROACH)
             or (prev in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE) and self.phase == MissionPhase.GO_AROUND)
+            or self.phase == MissionPhase.TRANSIT
         ):
             self.blend_left = c.blend_steps
         return self.phase
@@ -405,20 +585,13 @@ class MissionPilot:
         self._prev_e = None
         self._gtrack = None
 
-    def _track_psi(self, n_pos: float, e_pos: float, psi: float,
-                   aim_m: Optional[float] = None, gain: Optional[float] = None) -> float:
-        """Задатчик курса по путевому углу: наведение на точку оси + компенсация сноса.
-
-        Координаты `n_pos`/`e_pos` — вдоль/поперёк оси ВПП, `psi` — курс относительно
-        оси (как их отдаёт `xplane_raw_to_si` после поворота на курс ВПП).
-        `aim_m`/`gain` — переопределение дальности точки прицеливания и усиления
-        (в заходе ILS дальность большая, чтобы контур работал как оценка угла сноса).
-        """
+    def _update_track(self, n_pos: float, e_pos: float) -> None:
+        """Оценка путевого угла по смещению в системе ВПП (общая для `_track_psi` и `_track_point_psi`)."""
         c = self.cfg
         dt = max(1e-3, float(c.trim_dt))
         if self._prev_n is None:
             self._prev_n, self._prev_e = n_pos, e_pos
-            return psi
+            return
         dn = n_pos - self._prev_n
         de = e_pos - self._prev_e
         self._prev_n, self._prev_e = n_pos, e_pos
@@ -430,6 +603,38 @@ class MissionPilot:
                 a = min(1.0, dt / max(1e-3, float(c.track_tau_s)))
                 d = ((g_inst - self._gtrack + math.pi) % (2.0 * math.pi)) - math.pi
                 self._gtrack = ((self._gtrack + a * d + math.pi) % (2.0 * math.pi)) - math.pi
+
+    def _track_point_psi(self, n_pos: float, e_pos: float, psi: float,
+                         n_t: float, e_t: float) -> float:
+        """Задатчик курса «прямо на точку» (n_t, e_t) с компенсацией сноса по путевому углу.
+
+        Тот же закон, что `_track_psi`, но цель — произвольная точка (точка входа в створ
+        или точка маршрута): курс = текущий курс + k*(требуемый путевой угол − фактический).
+        """
+        c = self.cfg
+        first = self._prev_n is None
+        self._update_track(n_pos, e_pos)
+        g_des = math.atan2(e_t - e_pos, n_t - n_pos)
+        if first or self._gtrack is None:
+            return psi + g_des
+        corr = ((g_des - self._gtrack + math.pi) % (2.0 * math.pi)) - math.pi
+        lim = math.radians(abs(float(c.track_max_deg)))
+        corr = max(-lim, min(lim, float(c.track_gain) * corr))
+        return psi + corr
+
+    def _track_psi(self, n_pos: float, e_pos: float, psi: float,
+                   aim_m: Optional[float] = None, gain: Optional[float] = None) -> float:
+        """Задатчик курса по путевому углу: наведение на точку оси + компенсация сноса.
+
+        Координаты `n_pos`/`e_pos` — вдоль/поперёк оси ВПП, `psi` — магнитный курс.
+        `aim_m`/`gain` — переопределение дальности точки прицеливания и усиления
+        (в заходе ILS дальность большая, чтобы контур работал как оценка угла сноса).
+        """
+        c = self.cfg
+        first = self._prev_n is None
+        self._update_track(n_pos, e_pos)
+        if first:
+            return psi
         aim = float(c.track_aim_m if aim_m is None else aim_m)
         k = float(c.track_gain if gain is None else gain)
         g_des = math.atan2(-e_pos, max(200.0, aim))
@@ -478,26 +683,45 @@ class MissionPilot:
             raw_act = self.takeoff.action(si, si["ctrl"])
             if c.takeoff_assist:
                 raw_act = self._assist_takeoff(raw_act, si)
-        elif phase in (MissionPhase.CRUISE, MissionPhase.GO_AROUND):
+        elif phase in (MissionPhase.CRUISE, MissionPhase.TRANSIT, MissionPhase.GO_AROUND):
             if phase == MissionPhase.GO_AROUND:
                 h_t, v_t, psi_t = c.rwy_elev_m + c.go_around_alt_m, 50.0, rwy_rad
+            elif phase == MissionPhase.TRANSIT and self._transit is not None:
+                # Переход «прямо на точку»: точка входа в створ или точка маршрута.
+                n_t, e_t, h_t, v_t = self._transit
+                h_t = self._terrain_floor(si, h_t)
+                psi_t = self._track_point_psi(n_pos, e_pos, float(si["psi"]), n_t, e_t)
+            elif self.targets is not None:
+                # «Лететь»: задатчики с пульта (высота MSL, скорость, курс °магнитный).
+                # Курс не задан — держим тот, что был (после взлёта это ось ВПП).
+                h_t = self._terrain_floor(si, float(self.targets.get("alt", si["h"])))
+                v_t = float(self.targets.get("ias", c.cruise_ias_ms))
+                psi_t = float(self.targets["hdg"]) * DEG if "hdg" in self.targets else float(si["psi"])
             else:
                 psi_t = self._track_psi(n_pos, e_pos, float(si["psi"]))
                 # Профиль высоты — по глиссаде (3°): к точке захвата ILS самолёт приходит
                 # НА глиссаде. Прежний пол 150 м держал самолёт на 40-65 м выше глиссады
                 # в ближней зоне (замер calm_far: h=150 при h_gs=85 на n=−1318) — ILS-сеть
                 # с такой ошибкой не справлялась и миссия уходила на второй круг.
-                h_t = c.rwy_elev_m + max(60.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN))
+                h_t = self._terrain_floor(si, c.rwy_elev_m + max(60.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN)))
                 v_t = c.cruise_ias_ms
             raw_act = self._goal_action(si, h_t, v_t, psi_t)
             hdg_err = ((psi_t - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
-            if (c.track_rud_kp > 0.0 or c.track_rud_kd > 0.0) and phase == MissionPhase.CRUISE:
+            if (c.track_rud_kp > 0.0 or c.track_rud_kd > 0.0) and phase in (MissionPhase.CRUISE, MissionPhase.TRANSIT):
                 d_rud = c.track_rud_kp * hdg_err - c.track_rud_kd * float(si.get("r", 0.0))
                 d_rud = max(-c.track_rud_max, min(c.track_rud_max, d_rud))
                 raw_act[2] = max(-1.0, min(1.0, raw_act[2] + d_rud))
             if c.precision_trim:
                 # Убираем постоянное смещение политики (|ΔH| 6..10 м, |Δкурс| 2..4°).
                 raw_act = self.trim.apply(raw_act, hdg_err, h_t - float(si["h"]))
+        elif phase in (MissionPhase.ROLLOUT, MissionPhase.LANDED) and on_ground:
+            # Пробег: газ в idle, ось держим рулём, элероны в ноль. ILS-сеть обучена только
+            # заходу/выравниванию: на земле она давала руль +0.59 и крутила самолёт по кругу
+            # (живой тест 2026-12-25: разворот на 180° за 10 с и IAS 18 м/с на месте).
+            hdg_err = ((rwy_rad - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
+            d_rud = c.rollout_rud_kp * hdg_err - c.rollout_rud_kd * float(si.get("r", 0.0))
+            d_rud = max(-c.rollout_rud_max, min(c.rollout_rud_max, d_rud))
+            raw_act = [0.0, 0.0, d_rud, -1.0]
         elif self.ils_policy is not None:
             if phase == MissionPhase.ILS_APPROACH and not on_ground:
                 bias = math.radians(abs(c.ils_xtrim_kp_deg)) * e_pos
@@ -674,6 +898,70 @@ def simulate_mission_trajectory(
     }
 
 
+def _num(v: Any) -> Optional[float]:
+    """Число из JSON пульта; None для пустых/нечисловых значений."""
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_control(path: str) -> Optional[Dict[str, Any]]:
+    """Читает JSON пульта «Пилот»; None — если файла нет или он битый (миссию не роняем)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _apply_action(pilot: MissionPilot, act: str, body: Dict[str, Any],
+                  frame: Optional[RunwayFrame], si: Dict[str, Any]) -> None:
+    """Одна команда пульта: «Взлёт» / «Лететь» / «Посадить» / «По точкам»."""
+    alt, ias, hdg = _num(body.get("alt")), _num(body.get("ias")), _num(body.get("hdg"))
+    if act == "takeoff":
+        pilot.set_targets(alt, ias, None, switch=False)     # после отрыва курс — ось ВПП
+        pilot.arm_takeoff()
+    elif act == "fly":
+        pilot.set_targets(alt, ias, hdg, switch=True)
+    elif act == "land":
+        pilot.request_landing()
+    elif act == "route":
+        points: List[Tuple[float, float, float, float]] = []
+        for row in (body.get("route") or []):
+            try:
+                rlat, rlon = float(row[0]), float(row[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if frame is None:
+                continue                                    # без системы ВПП маршрут не построить
+            ralt = _num(row[2]) if len(row) > 2 else None
+            rias = _num(row[3]) if len(row) > 3 else None
+            rn, re = frame.to_local(rlat, rlon)
+            points.append((rn, re, ralt if ralt is not None else float(si["h"]),
+                           rias if rias is not None else pilot.cfg.cruise_ias_ms))
+        if points:
+            pilot.set_targets(alt, ias, hdg, switch=False)
+            pilot.set_route(points)
+
+
+def _apply_control(pilot: MissionPilot, ctrl: Dict[str, Any], seen_seq: Any,
+                   frame: Optional[RunwayFrame], si: Dict[str, Any]) -> Any:
+    """Применяет control-файл пульта: новую команду (`seq` изменился) и/или задатчики на лету."""
+    seq = ctrl.get("seq")
+    act = str(ctrl.get("action") or "").strip().lower()
+    if seq != seen_seq:
+        _apply_action(pilot, act, ctrl, frame, si)
+        return seq
+    if pilot.targets is not None and act == "fly":
+        # Подкрутили ALT/IAS/HDG в полёте: числа обновляем, фазу не трогаем.
+        pilot.set_targets(_num(ctrl.get("alt")), _num(ctrl.get("ias")), _num(ctrl.get("hdg")), switch=False)
+    return seen_seq
+
+
 def run_xplane_mission(
     goal_ckpt: str,
     ils_ckpt: Optional[str],
@@ -685,8 +973,9 @@ def run_xplane_mission(
     shadow: bool = True,
     rwy_n: float = 0.0,
     rwy_e: float = 0.0,
-    rwy_elev_m: float = 0.0,
-    rwy_hdg_deg: float = 0.0,
+    rwy_elev_m: Optional[float] = None,
+    rwy_hdg_deg: Optional[float] = None,
+    rwy_ref: Optional[str] = None,
     device: Optional[str] = None,
     max_steps: int = 0,
     transport: str = "auto",
@@ -698,8 +987,21 @@ def run_xplane_mission(
     smooth_rate: float = 3.0,
     safety: bool = True,
     record: Optional[str] = None,
+    control_file: Optional[str] = None,
+    action: Optional[str] = None,
+    targets: Optional[Dict[str, float]] = None,
 ) -> None:
-    """Подключает единого диспетчера миссии к X-Plane 11 по UDP (RREF/DREF или плагин XPlaneConnect)."""
+    """Подключает единого диспетчера миссии к X-Plane 11 по UDP (RREF/DREF или плагин XPlaneConnect).
+
+    Полоса: `rwy_ref` (`USSS/26R`) -> справочник `apt.dat`; иначе по координатам самолёта
+    (`apt.dat`: на земле — ближайший порог, в воздухе — конец с ближайшей точкой входа в
+    створ); иначе — ручные `rwy_hdg_deg`/`rwy_elev_m`; иначе — из самого X-Plane (курс на
+    земле и `h − y_agl` как высота ВПП). Ручной ввод курса/высоты больше не обязателен:
+    в живом тесте 2026-12-25 `--rwy-elev 0` при полосе на 220 м увёл самолёт в поле.
+
+    `control_file` — JSON пульта «Пилот» (`{"seq":N,"action":"takeoff|fly|land|route",
+    "alt":..,"ias":..,"hdg":..,"route":[[lat,lon,alt,ias],...]}`), опрашивается на лету.
+    """
     configure_fp32_eager()
     install_sigterm_handler()
     dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
@@ -708,11 +1010,12 @@ def run_xplane_mission(
     takeoff_net = ActorCriticNet.from_checkpoint(takeoff_ckpt, dev) if takeoff_ckpt else None
     client, channel_kind = make_udp_client(host, port, local_port, transport, xpc_port)
     client.subscribe(hz)
-    pilot = MissionPilot(goal_net, ils_net, MissionConfig(rwy_heading_deg=rwy_hdg_deg, rwy_elev_m=rwy_elev_m),
+    pilot = MissionPilot(goal_net, ils_net,
+                         MissionConfig(rwy_heading_deg=float(rwy_hdg_deg or 0.0),
+                                       rwy_elev_m=float(rwy_elev_m or 0.0)),
                          device=dev, takeoff_policy=takeoff_net)
 
     dt = 1.0 / max(1, hz)
-    rwy_rad = rwy_hdg_deg * DEG
     bridge_cfg = BridgeConfig(elev_scale=elev_scale, ail_scale=ail_scale, rud_scale=rud_scale,
                               smooth_tau=smooth_tau, smooth_rate=smooth_rate, safety=safety,
                               record=record)
@@ -721,16 +1024,66 @@ def run_xplane_mission(
         Path(record).parent.mkdir(parents=True, exist_ok=True)
     record_fp = open(record, "a", encoding="utf-8") if record else None
     channel = transport_label(channel_kind, host, port, local_port, xpc_port)
-    print(f"[mission] X-Plane {channel} | shadow={shadow} | rwy=({rwy_n:.0f},{rwy_e:.0f}) hdg={rwy_hdg_deg:.0f}°", flush=True)
+    print(f"[mission] X-Plane {channel} | shadow={shadow}", flush=True)
     if takeoff_net is not None:
         print("[mission] политика взлёта: включение на ВПП (|hdg-ось| <= 8 град, IAS <= 8 м/с), "
               "передача маршрутной политике на 120 м AGL", flush=True)
+    # --- Полоса и её система координат (n — вдоль оси захода, e — вправо) ---
+    state: Dict[str, Any] = {"runway": None, "frame": None, "resolved": False}
+    if rwy_ref:
+        found = find_runway(rwy_ref)
+        if found is not None:
+            state["runway"] = found
+        else:
+            print(f"[mission] полоса {rwy_ref!r} в apt.dat не найдена — определю по координатам", flush=True)
+
+    def resolve_runway(si: Dict[str, Any], agl: float, on_ground: bool) -> None:
+        """Один раз определяет полосу/ось/порог и сообщает их пилоту."""
+        if state["resolved"]:
+            return
+        lat, lon = si.get("lat"), si.get("lon")
+        decl_deg = float(si.get("decl", 0.0)) / DEG
+        rwy: Optional[RunwayEnd] = state["runway"]
+        src = f"apt.dat {rwy_ref}" if (rwy is not None and rwy_ref) else "apt.dat"
+        if rwy is None and lat is not None and lon is not None:
+            rwy = (nearest_runway(lat, lon, radius_km=8.0) if on_ground
+                   else approach_end(lat, lon, gate_m=5500.0))
+            src = "apt.dat: ближайший порог" if on_ground else "apt.dat: поиск полосы"
+        if rwy is not None:
+            hdg_mag = (rwy.hdg_true_deg + decl_deg) % 360.0
+            if rwy_hdg_deg is not None:                       # ручное переопределение
+                hdg_mag = float(rwy_hdg_deg)
+                src += " + ручной курс"
+            pilot.set_runway(hdg_mag, rwy.elev_m if rwy_elev_m is None else float(rwy_elev_m))
+            state["runway"] = rwy
+            state["frame"] = RunwayFrame.from_runway(rwy)
+            state["resolved"] = True
+            print(f"[mission] полоса {rwy.ref} ({rwy.airport}): ось {hdg_mag:.1f}° магн. "
+                  f"(истинный {rwy.hdg_true_deg:.1f}° + склонение {decl_deg:+.1f}°), порог "
+                  f"{rwy.lat:.5f},{rwy.lon:.5f}, высота {pilot.cfg.rwy_elev_m:.0f} м [{src}]", flush=True)
+            return
+        # Справочника нет: привязываемся к самому самолёту (курс и высота из X-Plane).
+        hdg_mag = float(si["psi"]) / DEG if rwy_hdg_deg is None else float(rwy_hdg_deg)
+        elev = (float(si["h"]) - agl) if rwy_elev_m is None else float(rwy_elev_m)
+        pilot.set_runway(hdg_mag, elev)
+        if lat is not None and lon is not None:
+            state["frame"] = RunwayFrame.from_anchor(lat, lon, hdg_mag - decl_deg)
+            src = "привязка к самолёту (lat/lon)"
+        else:
+            src = "привязка к самолёту (local_x/z)"
+        state["resolved"] = True
+        print(f"[mission] ось ВПП: курс {hdg_mag:.1f}° магн., высота порога {elev:.0f} м [{src}]", flush=True)
+
     if not shadow:
         client.set_override(True)
     step = 0
     t_start = time.time()
     last_warn = 0.0
     anchored = False
+    seen_seq: Any = None
+    start_action = str(action or "").strip().lower() or None
+    start_targets = dict(targets or {})
+    brake = 0.0
     try:
         while not max_steps or step < max_steps:
             t0 = time.time()
@@ -748,24 +1101,43 @@ def run_xplane_mission(
             # X-Plane OpenGL: local_x = East (+), local_z = South (+) => North = -local_z
             n_world = -float(raw.get("local_z", 0.0))
             e_world = float(raw.get("local_x", 0.0))
-            if not anchored and rwy_n == 0.0 and rwy_e == 0.0:
-                # Геометрия миссии считается от торца ВПП. Без привязки ось оказывалась
-                # в точке старта симулятора (километры от аэродрома), и после передачи
-                # управления цель по курсу уводила самолёт в сторону.
-                rwy_n, rwy_e = n_world, e_world
-                print(f"[mission] ось ВПП привязана к позиции: N={rwy_n:.1f} E={rwy_e:.1f}",
-                      flush=True)
-            anchored = True
-            dn, de = n_world - rwy_n, e_world - rwy_e
-            n_pos = dn * math.cos(rwy_rad) + de * math.sin(rwy_rad)
-            e_pos = -dn * math.sin(rwy_rad) + de * math.cos(rwy_rad)
-            agl = _agl(si, rwy_elev_m)
+            agl = _agl(si, float(pilot.cfg.rwy_elev_m))
             # Порог 1.5 м: с `y_agl` X-Plane на земле показывает высоту ЦТ над полосой
             # (~1 м у C172), с MSL-оценкой это ~0..0.3 м. Оба варианта = «на земле».
             on_ground = agl <= 1.5
+            resolve_runway(si, agl, on_ground)
+            frame: Optional[RunwayFrame] = state["frame"]
+            lat, lon = si.get("lat"), si.get("lon")
+            if frame is not None and lat is not None and lon is not None:
+                # Система ВПП из справочника apt.dat: координаты самолёта -> (n, e) в метрах.
+                n_pos, e_pos = frame.to_local(lat, lon)
+            else:
+                # Запасной путь (нет apt.dat/координат): локальные координаты X-Plane от
+                # точки привязки. Без привязки ось оказывалась в точке старта симулятора
+                # (километры от аэродрома), и цель по курсу уводила самолёт в сторону.
+                if not anchored:
+                    rwy_n, rwy_e = n_world, e_world
+                    anchored = True
+                    print(f"[mission] точка привязки: N={rwy_n:.1f} E={rwy_e:.1f}", flush=True)
+                dn, de = n_world - rwy_n, e_world - rwy_e
+                rwy_rad = pilot.cfg.rwy_heading_deg * DEG
+                n_pos = dn * math.cos(rwy_rad) + de * math.sin(rwy_rad)
+                e_pos = -dn * math.sin(rwy_rad) + de * math.cos(rwy_rad)
 
-            min_h, min_ias = safety_limits(pilot.phase, on_ground)
-            reason = (check_safety_envelope(si, min_h=min_h, min_ias=min_ias)
+            # --- Пульт «Пилот»: команды и задатчики из control-файла (5 Гц) ---
+            if control_file and step % 5 == 0:
+                ctrl = _read_control(control_file)
+                if ctrl is not None:
+                    seen_seq = _apply_control(pilot, ctrl, seen_seq, frame, si)
+            elif start_action and step == 0:
+                _apply_action(pilot, start_action, start_targets, frame, si)
+                start_action = None
+
+            # Пороги конверта считаем по AGL (земля под самолётом), а не по MSL.
+            min_agl, min_ias = safety_limits(pilot.phase, on_ground, pilot.cfg)
+            si_safety = dict(si)
+            si_safety["h"] = agl
+            reason = (check_safety_envelope(si_safety, min_h=min_agl, min_ias=min_ias)
                       if safety else None)
             if reason and not shadow:
                 print(f"[mission] АВАРИЙНЫЙ СБРОС override: {reason}", flush=True)
@@ -779,6 +1151,11 @@ def run_xplane_mission(
                 sent = list(smoother.update(cmd[0], cmd[1], cmd[2], cmd[3]))
                 client.send_controls(sent[0], sent[1], sent[2],
                                      throttle_action(sent[3], bridge_cfg.throttle_idle, bridge_cfg.throttle_gamma))
+                # Тормоза на пробеге: плавно (1.5/с) до 0.7, когда IAS уже мала.
+                brake_t = (0.7 if (phase in (MissionPhase.ROLLOUT, MissionPhase.LANDED) and on_ground
+                                   and float(si["ias"]) < float(pilot.cfg.rollout_brake_below_ms)) else 0.0)
+                brake += max(-1.5 * dt, min(1.5 * dt, brake_t - brake))
+                client.set_brakes(brake)
             if record_fp is not None:
                 record_fp.write(json.dumps({
                     "time": time.time(), "step": step, "transport": channel_kind,
@@ -805,6 +1182,7 @@ def run_xplane_mission(
     finally:
         if not shadow:
             try:
+                client.set_brakes(0.0)
                 client.set_override(False)
             except Exception:
                 pass
@@ -832,8 +1210,19 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--dist", type=float, default=4800.0)
     ap.add_argument("--lat", type=float, default=220.0)
     ap.add_argument("--hdg", type=float, default=-25.0)
-    ap.add_argument("--rwy-hdg", type=float, default=0.0, help="Курс ВПП, ° (взлёт и ось ILS)")
-    ap.add_argument("--rwy-elev", type=float, default=0.0, help="Высота ВПП, м MSL (AGL при взлёте)")
+    ap.add_argument("--rwy-hdg", type=float, default=None,
+                    help="Курс ВПП, ° магнитный (по умолчанию — из справочника apt.dat или из X-Plane)")
+    ap.add_argument("--rwy-elev", type=float, default=None,
+                    help="Высота ВПП, м MSL (по умолчанию — из apt.dat или h − y_agl в X-Plane)")
+    ap.add_argument("--rwy", default=None, metavar="ICAO/НОМЕР",
+                    help="Полоса для взлёта/посадки, напр. USSS/26R (по умолчанию — по координатам из apt.dat)")
+    ap.add_argument("--control-file", default=None,
+                    help="JSON пульта «Пилот»: action (takeoff|fly|land|route), alt, ias, hdg, route")
+    ap.add_argument("--action", choices=("takeoff", "fly", "land"), default=None,
+                    help="Стартовая команда без пульта: взлёт / полёт по задатчикам / посадка")
+    ap.add_argument("--alt", type=float, default=None, help="Задатчик высоты, м MSL (для --action fly)")
+    ap.add_argument("--ias", type=float, default=None, help="Задатчик скорости, м/с")
+    ap.add_argument("--hdg-target", type=float, default=None, help="Задатчик курса, ° магнитный")
     ap.add_argument("--crosswind", type=float, default=5.0)
     ap.add_argument("--device", default=None)
     ap.add_argument("--elev-scale", type=float, default=1.00)
@@ -853,11 +1242,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         run_xplane_mission(args.goal_checkpoint, args.ils_checkpoint, host=args.host, port=args.port,
                            local_port=args.local_port, hz=args.hz, shadow=not args.control, device=args.device,
                            takeoff_ckpt=args.takeoff_checkpoint, rwy_hdg_deg=args.rwy_hdg,
-                           rwy_elev_m=args.rwy_elev,
+                           rwy_elev_m=args.rwy_elev, rwy_ref=args.rwy,
                            transport=args.transport, xpc_port=args.xpc_port,
                            elev_scale=args.elev_scale, ail_scale=args.ail_scale, rud_scale=args.rud_scale,
                            smooth_tau=args.smooth_tau, smooth_rate=args.smooth_rate,
-                           safety=not args.no_safety, record=args.record)
+                           safety=not args.no_safety, record=args.record,
+                           control_file=args.control_file, action=args.action,
+                           targets={"alt": args.alt, "ias": args.ias, "hdg": args.hdg_target})
         return
 
     res = simulate_mission_trajectory(

@@ -1,8 +1,14 @@
 """
 infer.py
 ========
-Локальный пульт ИНФЕРЕНСА: запуск полёта/миссии на готовых чекпойнтах и живое
-управление задатчиками (высота / скорость / курс) на лету через --control-file.
+Локальный пульт «Пилот»: один процесс миссии в X-Plane и четыре кнопки —
+**Взлёт / Лететь / Посадить / Стоп** (плюс маршрут по точкам).
+
+Никаких «режимов» и ручного ввода полосы: процесс запускается один раз
+(`autopilot mission --xplane --control --control-file ...`), а кнопки пишут команды
+в `artifacts/infer_control.json`. Полосу пилот берёт сам из X-Plane: справочник
+`apt.dat` + координаты самолёта (`autopilot/bridge/runways.py`), высота порога — из
+`apt.dat` или `h − y_agl`. Модели — финальная тройка из `models/`.
 
 Запуск:
     python -m autopilot infer                 # http://127.0.0.1:1489
@@ -26,41 +32,14 @@ from typing import Any, Dict, List, Optional
 
 from .runctl import PROJECT_ROOT, python_executable
 
-_MODES = {
-    "goal_control": ["--control"],                        # прямой полёт (bridge, управление)
-    "goal_shadow": [],                                    # прямой полёт (bridge, shadow)
-    "fly": [],                                            # полёт в штатном симуляторе (без X-Plane)
-    "sim": [],                                            # встроенный 6-DoF симулятор миссии
-    "shadow": ["--xplane"],                               # миссия в X-Plane (только чтение)
-    "control": ["--xplane", "--control"],                 # миссия в X-Plane (управление)
-    "mission": [],                                        # полная миссия: маршрут + посадка
-    "takeoff": ["--xplane", "--control"],                 # взлёт с ВПП + миссия в X-Plane
-}
-
-
 #: Роли моделей -> канонические файлы финальных сетей (ровно три, chmod 444).
 _MODEL_ROLES: Dict[str, str] = {
     "goal": "models/cruise.pt",
     "ils": "models/ils_landing.pt",
     "takeoff": "models/takeoff.pt",
 }
-#: Какие роли обязательны для режима: без них запуск отклоняется с понятной ошибкой,
-#: а не падением внутри миссии (раньше ILS можно было не выбрать — миссия молча
-#: подставляла резервный PID, и посадка шла «не той» логикой).
-_MODE_ROLES: Dict[str, tuple] = {
-    "goal_control": ("goal",),
-    "goal_shadow": ("goal",),
-    "fly": ("goal",),
-    "sim": ("goal", "ils"),
-    "mission": ("goal", "ils"),
-    "shadow": ("goal", "ils"),
-    "control": ("goal", "ils"),
-    "takeoff": ("goal", "ils", "takeoff"),
-}
-#: Режимы, которым нужна геометрия ВПП: ось ILS и высота порога (глиссада, выравнивание).
-_RWY_MODES = ("takeoff", "control", "shadow")
-#: Режимы, где параметры сценария (dist/lat/hdg/crosswind) задают начальное положение.
-_SIM_SCENARIO_MODES = ("sim", "mission")
+#: Команды пульта (уходят в `action` control-файла и в `--action` при запуске).
+_ACTIONS = ("takeoff", "fly", "land", "route")
 
 
 def _ckpt_list(root: Path) -> Dict[str, List[str]]:
@@ -101,17 +80,18 @@ def _model_defaults(root: Path) -> Dict[str, str]:
 
 
 class InferApp:
-    """Один активный процесс полёта/миссии + живые задатчики и телеметрия."""
+    """Один активный процесс «Пилота» + команды с пульта (control-файл) и телеметрия."""
 
     def __init__(self, root: Path = PROJECT_ROOT) -> None:
         self.root = Path(root)
         self.proc: Optional[subprocess.Popen] = None
-        self.mode = "goal_control"
         self.cmd = ""
         self.log_path = self.root / "artifacts" / "infer.log"
         self.rec_path = self.root / "artifacts" / "infer_telemetry.jsonl"
         self.control_path = self.root / "artifacts" / "infer_control.json"
-        self.targets: Dict[str, Optional[float]] = {"alt": 1000.0, "ias": 55.0, "hdg": 67.0}
+        #: Содержимое control-файла: команда (`seq` растёт на каждое нажатие) + задатчики.
+        self.control: Dict[str, Any] = {"seq": 0, "action": "", "alt": 1000.0, "ias": 46.0,
+                                        "hdg": None, "rwy": "", "route": []}
         self.started_at = 0.0
         self._lock = threading.Lock()
 
@@ -146,6 +126,9 @@ class InferApp:
             out["h_ft"] = out["h"] * 3.28084
         if "ias" in out:
             out["ias_kt"] = out["ias"] * 1.94384
+        for k in ("agl", "lat", "lon"):
+            if isinstance(tel.get(k), (int, float)):
+                out[k] = float(tel[k])
         if isinstance(tel.get("phi"), (int, float)):
             out["phi"] = float(tel["phi"]) * rad2deg
         if isinstance(tel.get("theta"), (int, float)):
@@ -168,10 +151,11 @@ class InferApp:
     def status(self) -> Dict[str, Any]:
         return {
             "running": self.running(),
-            "mode": self.mode,
+            "action": self.control.get("action") or "",
             "cmd": self.cmd,
             "elapsed": round(time.time() - self.started_at, 1) if self.running() else 0.0,
-            "targets": self.targets,
+            "control": dict(self.control),
+            "targets": {k: self.control.get(k) for k in ("alt", "ias", "hdg")},
             "log": [ln.rstrip("\n") for ln in self._tail(self.log_path, 35)],
             "telemetry": self._telemetry(),
             "checkpoints": _ckpt_list(self.root),
@@ -186,89 +170,91 @@ class InferApp:
         default = _MODEL_ROLES[role]
         return default if (self.root / default).exists() else ""
 
-    def _write_control_file(self, targets: Dict[str, Optional[float]]) -> None:
+    def _write_control_file(self) -> None:
         self.control_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.control_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(targets), encoding="utf-8")
+        tmp.write_text(json.dumps(self.control, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.control_path)
 
+    @staticmethod
+    def _num(v: Any) -> Optional[float]:
+        return None if v in (None, "") else float(v)
+
+    def _apply_fields(self, body: Dict[str, Any]) -> Optional[str]:
+        """Переносит поля запроса в control; возвращает текст ошибки или None."""
+        for k in ("alt", "ias", "hdg"):
+            if k in body:
+                self.control[k] = self._num(body[k])
+        if "rwy" in body:
+            self.control["rwy"] = str(body.get("rwy") or "").strip().upper()
+        if "route" in body:
+            try:
+                self.control["route"] = _parse_route(body.get("route"))
+            except ValueError as exc:
+                return str(exc)
+        return None
+
     def set_targets(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Подкрутить задатчики на лету (без новой команды: `seq` не меняется)."""
         with self._lock:
-            updated: Dict[str, Optional[float]] = dict(self.targets)
-            for k in ("alt", "ias", "hdg"):
-                if k in body:
-                    v = body[k]
-                    updated[k] = None if v in (None, "") else float(v)
-            self.targets = updated
-            self._write_control_file(updated)
-            return {"ok": True, "targets": updated}
+            err = self._apply_fields(body)
+            if err:
+                return {"ok": False, "error": err}
+            self._write_control_file()
+            return {"ok": True, "targets": {k: self.control.get(k) for k in ("alt", "ias", "hdg")}}
+
+    def action(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Кнопка пульта на лету: «Взлёт» / «Лететь» / «Посадить» / «По точкам»."""
+        with self._lock:
+            act = str(body.get("action") or "").strip().lower()
+            if act not in _ACTIONS:
+                return {"ok": False, "error": f"неизвестная команда {act!r}"}
+            err = self._apply_fields(body)
+            if err:
+                return {"ok": False, "error": err}
+            if act == "route" and not self.control.get("route"):
+                return {"ok": False, "error": "маршрут пуст: нужны строки «широта, долгота»"}
+            self.control["seq"] = int(self.control.get("seq") or 0) + 1
+            self.control["action"] = act
+            self._write_control_file()
+            return {"ok": True, "action": act, "seq": self.control["seq"]}
 
     def start(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Запускает «Пилота» (один процесс миссии в X-Plane) с первой командой."""
         with self._lock:
             if self.running():
                 return {"ok": False, "error": "уже запущено"}
-            mode = str(body.get("mode") or "goal_control")
-            if mode not in _MODES:
-                return {"ok": False, "error": f"неизвестный режим {mode!r}"}
-            goal = self._pick(body, "goal")
-            ils = self._pick(body, "ils")
-            takeoff = self._pick(body, "takeoff")
-            missing = [r for r in _MODE_ROLES[mode] if not {"goal": goal, "ils": ils, "takeoff": takeoff}[r]]
+            act = str(body.get("action") or "fly").strip().lower()
+            if act not in _ACTIONS:
+                return {"ok": False, "error": f"неизвестная команда {act!r}"}
+            missing = [role for role, rel in _MODEL_ROLES.items() if not (self.root / rel).exists()]
             if missing:
-                roles = ", ".join(_MODEL_ROLES[r] for r in missing)
-                return {"ok": False, "error": f"режиму {mode} не хватает моделей: {roles}"}
-            for name in (goal, ils, takeoff):
-                if name and not (self.root / name).exists():
-                    return {"ok": False, "error": f"нет файла {name}"}
+                files = ", ".join(_MODEL_ROLES[role] for role in ("goal", "ils", "takeoff") if role in missing)
+                return {"ok": False, "error": f"не хватает моделей: {files}"}
+            err = self._apply_fields(body)
+            if err:
+                return {"ok": False, "error": err}
+            if act == "route" and not self.control.get("route"):
+                return {"ok": False, "error": "маршрут пуст: нужны строки «широта, долгота»"}
+            self.control["seq"] = int(self.control.get("seq") or 0) + 1
+            self.control["action"] = act
+            self._write_control_file()
 
-            is_goal = mode in ("goal_shadow", "goal_control")
-            is_fly = mode == "fly"
-            for k in ("alt", "ias", "hdg"):
-                v = body.get(k)
-                self.targets[k] = None if v in (None, "") else float(v)
-            self._write_control_file(self.targets)
-
-            if is_goal:
-                cmd = [python_executable(), "-m", "autopilot", "bridge", "--checkpoint", goal,
-                       "--control-file", str(self.control_path), "--no-safety"] + _MODES[mode]
-            elif is_fly:
-                cmd = [python_executable(), "-m", "autopilot", "fly", "--checkpoint", goal, "--seconds", "3600"]
-            else:
-                cmd = [python_executable(), "-m", "autopilot", "mission", "--goal-checkpoint", goal]
-                if ils:
-                    cmd += ["--ils-checkpoint", ils]
-                # Политику взлёта подключаем только в режиме взлёта: иначе в миссии
-                # «с текущего места» она молча включалась бы на ВПП (IAS<=8, курс=ось).
-                if takeoff and mode == "takeoff":
-                    cmd += ["--takeoff-checkpoint", takeoff]
-                cmd += _MODES[mode]
-
-            if mode not in ("sim", "fly", "mission"):
-                transport = str(body.get("transport") or "xpc").strip().lower()
-                port_val = int(body.get("port") or (49009 if transport == "xpc" else 49000))
-                cmd += ["--host", str(body.get("host") or "127.0.0.1"), "--transport", transport]
-                cmd += ["--xpc-port", str(port_val)] if transport == "xpc" else ["--port", str(port_val)]
-
-            if mode in _RWY_MODES:
-                # Ось ILS и высота порога: нужны не только взлёту, но и заходу в X-Plane
-                # (раньше `--rwy-hdg/--rwy-elev` уходили только в режим takeoff, и миссия
-                # в X-Plane считала ось по курсу 0° и порог на высоте 0 м).
-                for key, flag in (("rwy_hdg", "--rwy-hdg"), ("rwy_elev", "--rwy-elev")):
-                    val = body.get(key)
-                    if val not in (None, ""):
-                        cmd += [flag, str(float(val))]
-            if is_goal or is_fly:
-                keys = (("alt", "--alt"), ("ias", "--ias"), ("hdg", "--hdg"))
-            elif mode in _SIM_SCENARIO_MODES:
-                # Сценарий встроенного симулятора; в X-Plane dist/lat/hdg не используются.
-                keys = (("dist", "--dist"), ("lat", "--lat"), ("hdg", "--hdg"), ("crosswind", "--crosswind"))
-            else:
-                keys = ()
-            for key, flag in keys:
-                val = body.get(key)
-                if val not in (None, ""):
-                    cmd += [flag, str(float(val))]
-            cmd += ["--record", str(self.rec_path)]
+            cmd = [python_executable(), "-m", "autopilot", "mission",
+                   "--goal-checkpoint", _MODEL_ROLES["goal"],
+                   "--ils-checkpoint", _MODEL_ROLES["ils"],
+                   "--takeoff-checkpoint", _MODEL_ROLES["takeoff"],
+                   "--xplane", "--control",
+                   "--control-file", str(self.control_path),
+                   "--record", str(self.rec_path)]
+            transport = str(body.get("transport") or "xpc").strip().lower()
+            port_val = int(body.get("port") or (49009 if transport == "xpc" else 49000))
+            cmd += ["--host", str(body.get("host") or "127.0.0.1"), "--transport", transport]
+            cmd += ["--xpc-port", str(port_val)] if transport == "xpc" else ["--port", str(port_val)]
+            rwy = str(body.get("rwy") or self.control.get("rwy") or "").strip().upper()
+            if rwy:
+                # Ручное указание полосы (иначе пилот находит её сам по apt.dat и координатам).
+                cmd += ["--rwy", rwy]
 
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self.rec_path.parent.mkdir(parents=True, exist_ok=True)
@@ -276,8 +262,8 @@ class InferApp:
                 log.write("# " + " ".join(cmd) + "\n")
                 log.flush()
                 self.proc = subprocess.Popen(cmd, cwd=str(self.root), stdout=log, stderr=subprocess.STDOUT)
-            self.mode, self.cmd, self.started_at = mode, " ".join(cmd), time.time()
-            return {"ok": True, "mode": mode}
+            self.cmd, self.started_at = " ".join(cmd), time.time()
+            return {"ok": True, "action": act, "seq": self.control["seq"]}
 
     def stop(self) -> Dict[str, Any]:
         with self._lock:
@@ -301,21 +287,44 @@ class InferApp:
             return {"ok": True}
 
 
+def _parse_route(text: Any) -> List[List[float]]:
+    """Маршрут из текста пульта: строки «широта, долгота[, высота, скорость]»."""
+    if isinstance(text, (list, tuple)):
+        return [[float(x) for x in row] for row in text]
+    rows: List[List[float]] = []
+    raw = str(text or "").replace(";", "\n").replace("\t", " ")
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p for p in line.replace(",", " ").split() if p]
+        try:
+            vals = [float(p) for p in parts]
+        except ValueError as exc:
+            raise ValueError(f"строка маршрута не числа: {line!r}") from exc
+        if len(vals) < 2:
+            raise ValueError(f"нужны хотя бы широта и долгота: {line!r}")
+        rows.append(vals[:4])
+    return rows
+
+
 HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<title>Автопилот — Пульт полёта</title><style>
+<title>Автопилот — Пилот</title><style>
 :root{--bg:#0b0f14;--panel:#131922;--panel2:#0e141b;--bd:#222c38;--fg:#e2e8f0;--mu:#8b9bb4;--ac:#38bdf8;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:13.5px/1.45 system-ui,sans-serif}
 header{padding:12px 18px;border-bottom:1px solid var(--bd);display:flex;gap:10px;align-items:center;background:var(--panel)}
-h1{font-size:15px;margin:0;font-weight:700}main{padding:14px 18px;display:grid;gap:14px;grid-template-columns:330px 1fr;align-items:start}
+h1{font-size:15px;margin:0;font-weight:700}main{padding:14px 18px;display:grid;gap:14px;grid-template-columns:360px 1fr;align-items:start}
 @media(max-width:960px){main{grid-template-columns:1fr}}
 .card{background:var(--panel);border:1px solid var(--bd);border-radius:10px;padding:14px}
 .card h3{margin:0 0 10px;font-size:13px;color:var(--ac);text-transform:uppercase;letter-spacing:.4px}
 label{display:block;margin:8px 0 4px;color:var(--mu);font-size:11.5px}
-select,input{width:100%;background:#090d12;color:var(--fg);border:1px solid var(--bd);border-radius:7px;padding:7px 9px;font-size:13px}
+select,input,textarea{width:100%;background:#090d12;color:var(--fg);border:1px solid var(--bd);border-radius:7px;padding:7px 9px;font-size:13px}
+textarea{font-family:ui-monospace,monospace;font-size:12px;resize:vertical}
 button{background:var(--ac);color:#04101f;border:0;border-radius:7px;padding:8px 12px;font-weight:700;cursor:pointer;font-size:12.5px}
 button.sec{background:#232d3a;color:var(--fg)}button.bad{background:var(--bad);color:#fff}
-button.step{background:#1b2430;color:var(--fg);padding:5px 8px;font-size:12px;border:1px solid var(--bd)}
+button.big{padding:12px 10px;font-size:14px;flex:1}
 button:disabled{opacity:.45;cursor:default}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
 .pill{font-size:11.5px;padding:2px 9px;border-radius:999px;background:#232d3a;color:var(--fg);font-weight:600}
 .pill.ok{background:rgba(34,197,94,.18);color:var(--ok)}.pill.bad{background:rgba(239,68,68,.18);color:var(--bad)}
 .row{display:flex;gap:8px;align-items:center}.row>*{flex:1}
@@ -323,116 +332,62 @@ button:disabled{opacity:.45;cursor:default}
 .kpi{background:var(--panel2);border:1px solid var(--bd);border-radius:8px;padding:10px 12px}
 .kpi .lbl{font-size:11px;color:var(--mu)}.kpi .val{font-size:19px;font-weight:700;font-family:ui-monospace,monospace;margin-top:2px}
 .kpi .sub{font-size:11px;color:var(--mu);font-family:ui-monospace,monospace;margin-top:2px}
-.mcp{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
-.mcp-box{background:var(--panel2);border:1px solid var(--bd);border-radius:8px;padding:10px}
-.mcp-box .title{font-size:11px;color:var(--mu);margin-bottom:4px}
-.mcp-btns{display:flex;gap:4px;margin-top:6px}.mcp-btns button{flex:1}
 .bars{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:12px}
 .bar-wrap{background:var(--panel2);border:1px solid var(--bd);border-radius:8px;padding:8px 10px}
 .bar-track{height:6px;background:#1e293b;border-radius:99px;overflow:hidden;margin-top:6px}
 .bar-fill{height:100%;background:var(--ac);width:50%;transition:width .15s}
-pre{margin:0;white-space:pre-wrap;font-size:11.5px;max-height:240px;overflow:auto;color:#9fb0c3;background:#090d12;border:1px solid var(--bd);border-radius:8px;padding:10px;font-family:ui-monospace,monospace}
-.hidden{display:none}
+pre{margin:0;white-space:pre-wrap;font-size:11.5px;max-height:260px;overflow:auto;color:#9fb0c3;background:#090d12;border:1px solid var(--bd);border-radius:8px;padding:10px;font-family:ui-monospace,monospace}
+.hint{margin:8px 0 2px;color:var(--mu);font-size:11.5px;line-height:1.4}
 </style></head><body>
 <header>
- <h1>Автопилот X-Plane</h1>
+ <h1>Автопилот X-Plane — Пилот</h1>
  <span id="pill" class="pill bad">off</span>
- <span id="mode" class="pill">goal_control</span>
+ <span id="actionPill" class="pill">—</span>
  <span id="phasePill" class="pill">—</span>
  <span style="flex:1"></span>
  <span id="elapsed" style="color:var(--mu);font-family:ui-monospace,monospace"></span>
 </header>
 <main>
  <div class="card">
-  <h3>Подключение и запуск</h3>
-  <label>Режим работы</label>
-  <select id="rmode" onchange="syncMode()">
-   <option value="takeoff" selected>X-Plane: взлёт с ВПП + миссия (все 3 модели)</option>
-   <option value="control">X-Plane: миссия с текущего места (Goal + ILS)</option>
-   <option value="shadow">X-Plane: миссия, только расчёт команд (shadow)</option>
-   <option value="goal_control">X-Plane: полёт по задатчикам ALT/IAS/HDG (только Goal)</option>
-   <option value="goal_shadow">X-Plane: полёт по задатчикам, shadow (только Goal)</option>
-   <option value="sim">Симулятор: полная миссия (без X-Plane)</option>
-   <option value="mission">Симулятор: Mission + ILS</option>
-   <option value="fly">Симулятор: полёт по задатчикам (только Goal)</option>
+  <h3>Пилот</h3>
+  <div class="btns">
+   <button id="btnTakeoff" class="big" onclick="press('takeoff')">Взлёт</button>
+   <button id="btnFly" class="big sec" onclick="press('fly')">Лететь</button>
+  </div>
+  <div class="btns" style="margin-top:8px">
+   <button id="btnLand" class="big" style="background:var(--ok);color:#04140a" onclick="press('land')">Посадить</button>
+   <button id="btnStop" class="big bad" onclick="press('stop')">Стоп</button>
+  </div>
+  <div class="hint">
+   Один процесс на всё: <b>Взлёт</b> (политика взлёта, после 120 м AGL — полёт по задатчикам),
+   <b>Лететь</b> (ALT / IAS / HDG), <b>Посадить</b> (пилот сам идёт на точку входа в створ,
+   ловит ось и глиссаду, садится), <b>Стоп</b> (снять override). Кнопка, нажатая до запуска,
+   запускает процесс. Полосу пилот берёт из X-Plane (apt.dat + координаты) — курс и высоту
+   вводить не нужно; поле «Полоса» — только если нужна конкретная (например USSS/26R).
+  </div>
+  <div class="row">
+   <div><label>Высота, м MSL</label><input id="alt" type="number" step="10" value="1000"></div>
+   <div><label>Скорость, м/с</label><input id="ias" type="number" step="1" value="46"></div>
+  </div>
+  <div class="row">
+   <div><label>Курс, ° (пусто = держать)</label><input id="hdg" type="number" step="1" placeholder="авто"></div>
+   <div><label>Полоса (пусто = авто)</label><input id="rwy" placeholder="USSS/26R"></div>
+  </div>
+  <label>Точки маршрута: «широта, долгота[, высота, скорость]» построчно</label>
+  <textarea id="route" rows="3" placeholder="56.7447, 60.7412, 600, 46&#10;56.7300, 60.7000"></textarea>
+  <div class="btns" style="margin-top:8px">
+   <button class="sec" style="flex:1" onclick="press('route')">Лететь по точкам</button>
+  </div>
+  <label>Канал X-Plane</label>
+  <select id="transport" onchange="$('port').value=this.value==='xpc'?49009:49000">
+   <option value="xpc" selected>XPlaneConnect (xpc : 49009)</option>
+   <option value="rref">Встроенный UDP RREF (49000)</option>
   </select>
-  <div id="modeHint" style="margin:6px 0 2px;color:var(--mu);line-height:1.35"></div>
-  <label>Модель маршрута (Goal)</label><select id="goal"></select>
-  <div id="ilsWrap" style="display:none">
-   <label>Модель посадки (ILS)</label><select id="ils"></select>
-  </div>
-  <div id="toWrap" style="display:none">
-   <label>Модель взлёта (Takeoff)</label><select id="takeoff"></select>
-  </div>
-  <div id="rwyWrap" style="display:none">
-   <div class="row"><div><label>Курс ВПП, ° (магнитный, ось)</label><input id="rwyhdg" type="number" value="0"></div>
-    <div><label>Высота ВПП, м MSL</label><input id="rwyelev" type="number" value="0"></div></div>
-  </div>
-  <div id="ilsParams" style="display:none">
-   <div class="row"><div><label>Удаление до торца, м</label><input id="dist" type="number" value="4800"></div>
-    <div><label>Боковое смещение, м</label><input id="lat" type="number" value="220"></div></div>
-   <div class="row"><div><label>Начальное отклонение курса, °</label><input id="mhdg" type="number" value="-25"></div>
-    <div><label>Боковой ветер, м/с</label><input id="crosswind" type="number" value="3"></div></div>
-  </div>
-  <div id="xpWrap">
-   <label>Канал X-Plane</label>
-   <select id="transport" onchange="$('port').value=this.value==='xpc'?49009:49000">
-    <option value="xpc" selected>XPlaneConnect (xpc : 49009)</option>
-    <option value="rref">Встроенный UDP RREF (49000)</option>
-   </select>
-   <div class="row"><div><label>Host</label><input id="host" value="127.0.0.1"></div>
-    <div><label>Порт</label><input id="port" value="49009"></div></div>
-  </div>
-  <div class="row" style="margin-top:14px">
-   <button id="start">Старт</button>
-   <button id="stop" class="bad">Стоп</button>
-  </div>
+  <div class="row"><div><label>Host</label><input id="host" value="127.0.0.1"></div>
+   <div><label>Порт</label><input id="port" value="49009"></div></div>
   <div id="msg" style="margin-top:8px;color:var(--warn);font-size:12px"></div>
  </div>
-
  <div style="display:flex;flex-direction:column;gap:14px">
-  <div class="card" id="mcpCard">
-   <h3>Живые задатчики (меняются на лету)</h3>
-   <div class="mcp">
-    <div class="mcp-box">
-     <div class="title">Высота, м</div>
-     <input id="alt" type="number" step="10" value="1000">
-     <div class="mcp-btns">
-      <button class="step" onclick="nudge('alt',-100)">-100</button>
-      <button class="step" onclick="nudge('alt',-10)">-10</button>
-      <button class="step" onclick="nudge('alt',10)">+10</button>
-      <button class="step" onclick="nudge('alt',100)">+100</button>
-     </div>
-    </div>
-    <div class="mcp-box">
-     <div class="title">Скорость, м/с</div>
-     <input id="ias" type="number" step="1" value="55">
-     <div class="mcp-btns">
-      <button class="step" onclick="nudge('ias',-5)">-5</button>
-      <button class="step" onclick="nudge('ias',-1)">-1</button>
-      <button class="step" onclick="nudge('ias',1)">+1</button>
-      <button class="step" onclick="nudge('ias',5)">+5</button>
-     </div>
-    </div>
-    <div class="mcp-box">
-     <div class="title">Курс, ° (0–359)</div>
-     <input id="hdg" type="number" step="1" value="67">
-     <div class="mcp-btns">
-      <button class="step" onclick="nudgeHdg(-15)">-15</button>
-      <button class="step" onclick="nudgeHdg(-5)">-5</button>
-      <button class="step" onclick="nudgeHdg(5)">+5</button>
-      <button class="step" onclick="nudgeHdg(15)">+15</button>
-     </div>
-    </div>
-   </div>
-   <div class="row" style="margin-top:10px;gap:12px">
-    <button class="sec" onclick="applyTargets()">Применить задатчики на лету</button>
-    <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--fg);font-size:12.5px;flex:0 0 auto">
-     <input id="randChk" type="checkbox" style="width:auto" onchange="toggleRand()"> Рандом маршрута (вверх/вниз, курс)
-    </label>
-   </div>
-  </div>
-
   <div class="card">
    <h3>Приборы и рули</h3>
    <div class="kpis">
@@ -440,7 +395,7 @@ pre{margin:0;white-space:pre-wrap;font-size:11.5px;max-height:240px;overflow:aut
     <div class="kpi"><div class="lbl">Скорость (IAS)</div><div class="val" id="kSpd">—</div><div class="sub" id="kSpdSub">—</div></div>
     <div class="kpi"><div class="lbl">Курс (HDG)</div><div class="val" id="kHdg">—</div><div class="sub" id="kHdgSub">—</div></div>
     <div class="kpi"><div class="lbl">Крен (Roll)</div><div class="val" id="kPhi">—</div><div class="sub" id="kTheta">тангаж —</div></div>
-    <div class="kpi"><div class="lbl">Верт. скорость</div><div class="val" id="kVz">—</div><div class="sub" id="kDist">—</div></div>
+    <div class="kpi"><div class="lbl">Верт. скорость</div><div class="val" id="kVz">—</div><div class="sub" id="kAgl">—</div></div>
     <div class="kpi"><div class="lbl">Газ (Throttle)</div><div class="val" id="kThr">—</div><div class="sub" id="kRud">руль —</div></div>
    </div>
    <div class="bars">
@@ -458,59 +413,7 @@ pre{margin:0;white-space:pre-wrap;font-size:11.5px;max-height:240px;overflow:aut
  </div>
 </main><script>
 const $ = id => document.getElementById(id);
-let ck = {}, defs = {}, randTimer = null;
-function syncMode(){
-  const m = $("rmode").value;
-  const isGoal = (m === "goal_control" || m === "goal_shadow");
-  const isFly = (m === "fly");
-  const mission = !isGoal && !isFly;
-  const needsRwy = (m === "takeoff" || m === "control" || m === "shadow");
-  const simScenario = (m === "sim" || m === "mission");
-  $("ilsWrap").style.display = mission ? "block" : "none";
-  $("toWrap").style.display = (m === "takeoff") ? "block" : "none";
-  $("rwyWrap").style.display = needsRwy ? "block" : "none";
-  $("ilsParams").style.display = simScenario ? "block" : "none";
-  $("xpWrap").style.display = (simScenario || isFly) ? "none" : "block";
-  const hints = {
-    takeoff: "X-Plane: взлёт с ВПП (Takeoff) -> 120 м AGL -> маршрут (Goal) -> заход ILS (модель ILS) -> посадка. Нужны все три модели; поставь самолёт на ВПП, курс/высота ВПП — ось и порог (магнитный курс, м MSL).",
-    control: "X-Plane, миссия с текущего места (без взлёта): Goal + ILS. Курс/высота ВПП — ось ILS и глиссада. Чтобы начать со взлёта, выбери режим «взлёт с ВПП».",
-    shadow: "X-Plane, миссия без управления (только расчёт команд в лог): Goal + ILS, ось по курсу/высоте ВПП.",
-    goal_control: "Только модель Goal: полёт по задатчикам ALT / IAS / HDG (X-Plane, управление). ILS и взлёт не используются.",
-    goal_shadow: "Только модель Goal, без управления (расчёт команд). ILS и взлёт не используются.",
-    sim: "Встроенный симулятор: полная миссия маршрут -> захват ILS -> посадка (Goal + ILS). Параметры сценария (удаление/смещение/курс/ветер) — ниже.",
-    mission: "Встроенный симулятор: Mission + ILS (то же, что «полная миссия»).",
-    fly: "Встроенный симулятор: только модель Goal, полёт по задатчикам ALT / IAS / HDG."
-  };
-  $("modeHint").textContent = hints[m] || "";
-  const mcp = $("mcpCard"); if(mcp) mcp.style.display = (isGoal || isFly) ? "block" : "none";
-}
-function randTargets(){
-  const curAlt = Number($("alt").value || 1000);
-  const curHdg = Number($("hdg").value || 0);
-  const dAlt = (Math.floor(Math.random() * 7) - 3) * 50;      // -150..+150 м
-  const nextAlt = Math.max(600, Math.min(2500, curAlt + dAlt));
-  const nextIas = nextAlt > curAlt ? (45 + Math.floor(Math.random() * 10))   // при наборе 45..54 м/с
-                                   : (46 + Math.floor(Math.random() * 13));  // иначе 46..58 м/с
-  const dHdg = Math.floor(Math.random() * 121) - 60;           // -60..+60°
-  $("alt").value = nextAlt;
-  $("ias").value = nextIas;
-  $("hdg").value = ((Math.round(curHdg + dHdg) % 360) + 360) % 360;
-  applyTargets();
-}
-function toggleRand(){
-  if(randTimer){ clearInterval(randTimer); randTimer = null; }
-  if($("randChk").checked){
-    randTargets();
-    randTimer = setInterval(randTargets, 25000);
-  }
-}
-function fill(sel, items, pref){
-  const el = $(sel), prev = el.value;
-  el.innerHTML = "";
-  (items||[]).forEach(v=>{const o=document.createElement("option");o.value=v;o.textContent=v;el.appendChild(o);});
-  if(prev && [...el.options].some(o=>o.value===prev)) el.value = prev;
-  else if(pref && [...el.options].some(o=>o.value===pref)) el.value = pref;
-}
+const NAMES = {takeoff:"Взлёт", fly:"Полёт", land:"Посадка", route:"Маршрут", stop:"Стоп"};
 function fmt(v, d){ return (v===undefined||v===null||!Number.isFinite(Number(v))) ? "—" : Number(v).toFixed(d); }
 function setBar(bId, vId, val, isThr){
   if(val===undefined||val===null||!Number.isFinite(Number(val))){ $(vId).textContent="—"; $(bId).style.width="0%"; return; }
@@ -519,27 +422,31 @@ function setBar(bId, vId, val, isThr){
   const pct = isThr ? Math.max(0, Math.min(100, x*100)) : Math.max(0, Math.min(100, (x+1)*50));
   $(bId).style.width = pct.toFixed(0) + "%";
 }
-async function applyTargets(){
-  await post("api/targets", {alt:$("alt").value, ias:$("ias").value, hdg:$("hdg").value});
+async function post(url, body){
+  const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})});
+  const j = await r.json(); $("msg").textContent = j.ok ? "" : (j.error||"ошибка"); poll();
+  return j;
 }
-function nudge(id, delta){
-  const el = $(id); el.value = Math.round((Number(el.value||0) + delta)*10)/10;
-  applyTargets();
+function payload(act){
+  const p = {action: act, alt: $("alt").value, ias: $("ias").value, hdg: (act==="takeoff") ? "" : $("hdg").value, rwy: $("rwy").value};
+  if(act === "route") p.route = $("route").value;
+  return p;
 }
-function nudgeHdg(delta){
-  const el = $("hdg"); let v = (Math.round(Number(el.value||0) + delta) % 360 + 360) % 360;
-  el.value = v; applyTargets();
+async function press(act){
+  if(act === "stop"){ await post("api/stop", {}); return; }
+  const s = await (await fetch("api/status")).json();
+  if(s.running){ await post("api/action", payload(act)); return; }
+  const p = payload(act);
+  p.transport = $("transport").value; p.host = $("host").value; p.port = $("port").value;
+  await post("api/start", p);
 }
 async function poll(){
   try{
     const s = await (await fetch("api/status")).json();
     $("pill").textContent = s.running ? "running" : "off";
     $("pill").className = "pill " + (s.running ? "ok" : "bad");
-    $("mode").textContent = s.mode;
+    $("actionPill").textContent = NAMES[s.action] || s.action || "—";
     $("elapsed").textContent = s.running ? s.elapsed + " s" : "";
-    if(s.checkpoints){ const j = JSON.stringify(s.checkpoints) + JSON.stringify(s.defaults || {});
-      if(j !== JSON.stringify(ck) + JSON.stringify(defs)){ ck = s.checkpoints; defs = s.defaults || {};
-      fill("goal", ck.goal, defs.goal); fill("ils", ck.ils, defs.ils); fill("takeoff", ck.takeoff || [], defs.takeoff); } }
     const t = s.telemetry || {};
     $("phasePill").textContent = t.phase || "—";
     $("kAlt").textContent = t.h !== undefined ? fmt(t.h, 1) + " м" : "—";
@@ -551,7 +458,7 @@ async function poll(){
     $("kPhi").textContent = t.phi !== undefined ? fmt(t.phi, 1) + "°" : "—";
     $("kTheta").textContent = "тангаж " + (t.theta !== undefined ? fmt(t.theta, 1) + "°" : "—");
     $("kVz").textContent = t.vz !== undefined ? fmt(t.vz, 2) + " м/с" : "—";
-    $("kDist").textContent = t.dist !== undefined ? ("до торца " + fmt(t.dist, 0) + " м") : "горизонтальный полёт";
+    $("kAgl").textContent = t.agl !== undefined ? "AGL " + fmt(t.agl, 1) + " м" : "над землёй —";
     $("kThr").textContent = t.thr !== undefined ? fmt(t.thr*100, 0) + "%" : "—";
     $("kRud").textContent = "руль " + fmt(t.rud, 2);
     setBar("bAil", "vAil", t.ail, false);
@@ -559,29 +466,12 @@ async function poll(){
     setBar("bRud", "vRud", t.rud, false);
     setBar("bThr", "vThr", t.thr, true);
     $("log").textContent = (s.log||[]).join("\\n");
-    $("start").disabled = s.running; $("stop").disabled = !s.running;
+    $("btnStop").disabled = !s.running;
   } catch(e){}
 }
-async function post(url, body){
-  const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})});
-  const j = await r.json(); $("msg").textContent = j.ok ? "" : (j.error||"ошибка"); poll();
-}
-$("start").onclick = () => {
-  const m = $("rmode").value;
-  const mission = !(m === "goal_control" || m === "goal_shadow" || m === "fly");
-  const needsRwy = (m === "takeoff" || m === "control" || m === "shadow");
-  post("api/start", {goal_checkpoint:$("goal").value, ils_checkpoint: mission ? $("ils").value : "",
-    takeoff_checkpoint: (m === "takeoff") ? $("takeoff").value : "",
-    rwy_hdg: needsRwy ? $("rwyhdg").value : "",
-    rwy_elev: needsRwy ? $("rwyelev").value : "",
-    mode:m, transport:$("transport").value, host:$("host").value, port:$("port").value,
-    alt:$("alt").value, ias:$("ias").value,
-    hdg: mission ? $("mhdg").value : $("hdg").value,
-    dist:$("dist").value, lat:$("lat").value, crosswind:$("crosswind").value});
-};
-$("stop").onclick = () => post("api/stop");
-syncMode(); poll(); setInterval(poll, 1000);
-</script></body></html>"""
+poll(); setInterval(poll, 1000);
+</script></body></html>
+"""
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -615,8 +505,12 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/api/start":
             res = self.app.start(body)
             return self._send(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+        if self.path == "/api/action":
+            res = self.app.action(body)
+            return self._send(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
         if self.path == "/api/targets":
-            return self._send(HTTPStatus.OK, self.app.set_targets(body))
+            res = self.app.set_targets(body)
+            return self._send(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
         if self.path == "/api/stop":
             return self._send(HTTPStatus.OK, self.app.stop())
         return self._send(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
