@@ -38,29 +38,66 @@ _MODES = {
 }
 
 
+#: Роли моделей -> канонические файлы финальных сетей (ровно три, chmod 444).
+_MODEL_ROLES: Dict[str, str] = {
+    "goal": "models/cruise.pt",
+    "ils": "models/ils_landing.pt",
+    "takeoff": "models/takeoff.pt",
+}
+#: Какие роли обязательны для режима: без них запуск отклоняется с понятной ошибкой,
+#: а не падением внутри миссии (раньше ILS можно было не выбрать — миссия молча
+#: подставляла резервный PID, и посадка шла «не той» логикой).
+_MODE_ROLES: Dict[str, tuple] = {
+    "goal_control": ("goal",),
+    "goal_shadow": ("goal",),
+    "fly": ("goal",),
+    "sim": ("goal", "ils"),
+    "mission": ("goal", "ils"),
+    "shadow": ("goal", "ils"),
+    "control": ("goal", "ils"),
+    "takeoff": ("goal", "ils", "takeoff"),
+}
+#: Режимы, которым нужна геометрия ВПП: ось ILS и высота порога (глиссада, выравнивание).
+_RWY_MODES = ("takeoff", "control", "shadow")
+#: Режимы, где параметры сценария (dist/lat/hdg/crosswind) задают начальное положение.
+_SIM_SCENARIO_MODES = ("sim", "mission")
+
+
 def _ckpt_list(root: Path) -> Dict[str, List[str]]:
-    """Чекпойнты проекта: корень + checkpoints/*.pt + best/*.pt + runs/*/checkpoints/best.pt."""
-    goal: List[str] = []
-    ils: List[str] = []
-    takeoff: List[str] = []
+    """Модели для пульта, разложенные по ролям (goal / ils / takeoff).
+
+    Сначала финальная тройка из `models/` — по одной модели на роль и первой в списке.
+    Если `models/` пуст (чистое дерево после обучения), падаем на legacy-поиск:
+    корень + `checkpoints/` + `best/` + `runs/*/checkpoints/best.pt`.
+    """
+    root = Path(root)
+    out: Dict[str, List[str]] = {"goal": [], "ils": [], "takeoff": []}
+    for role, rel in _MODEL_ROLES.items():
+        if (root / rel).exists():
+            out[role].append(rel)
+    if all(out.values()):
+        return out                                   # финальная тройка на месте
     best = sorted(root.glob("best/*.pt"))
     best_names = {p.name for p in best}
     cands = (
-        best
+        sorted(root.glob("models/*.pt"))
+        + best
         + [p for p in sorted(root.glob("*.pt")) if p.name not in best_names]
         + sorted(root.glob("checkpoints/*.pt"))
         + sorted(root.glob("runs/*/checkpoints/best.pt"))
-        + sorted(root.glob("models/*.pt"))
     )
     for p in cands:
         rel = str(p.relative_to(root))
-        if "takeoff" in p.name.lower():
-            takeoff.append(rel)
-        elif "ils" in p.name.lower() or "ils" in str(p.parent).lower():
-            ils.append(rel)
-        else:
-            goal.append(rel)
-    return {"goal": goal, "ils": ils, "takeoff": takeoff}
+        low = p.name.lower()
+        role = "takeoff" if "takeoff" in low else ("ils" if ("ils" in low or "ils" in str(p.parent).lower()) else "goal")
+        if rel not in out[role]:
+            out[role].append(rel)
+    return out
+
+
+def _model_defaults(root: Path) -> Dict[str, str]:
+    """Каноническая модель на роль, если файл есть (её пульт и подставляет по умолчанию)."""
+    return {role: (rel if (Path(root) / rel).exists() else "") for role, rel in _MODEL_ROLES.items()}
 
 
 class InferApp:
@@ -138,7 +175,16 @@ class InferApp:
             "log": [ln.rstrip("\n") for ln in self._tail(self.log_path, 35)],
             "telemetry": self._telemetry(),
             "checkpoints": _ckpt_list(self.root),
+            "defaults": _model_defaults(self.root),
         }
+
+    def _pick(self, body: Dict[str, Any], role: str) -> str:
+        """Модель для роли: из запроса, иначе каноническая из `models/` (если есть)."""
+        rel = str(body.get(f"{role}_checkpoint") or "").strip()
+        if rel:
+            return rel
+        default = _MODEL_ROLES[role]
+        return default if (self.root / default).exists() else ""
 
     def _write_control_file(self, targets: Dict[str, Optional[float]]) -> None:
         self.control_path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,11 +210,13 @@ class InferApp:
             mode = str(body.get("mode") or "goal_control")
             if mode not in _MODES:
                 return {"ok": False, "error": f"неизвестный режим {mode!r}"}
-            goal = str(body.get("goal_checkpoint") or "").strip()
-            ils = str(body.get("ils_checkpoint") or "").strip()
-            takeoff = str(body.get("takeoff_checkpoint") or "").strip()
-            if not goal:
-                return {"ok": False, "error": "нужен goal-чекпойнт"}
+            goal = self._pick(body, "goal")
+            ils = self._pick(body, "ils")
+            takeoff = self._pick(body, "takeoff")
+            missing = [r for r in _MODE_ROLES[mode] if not {"goal": goal, "ils": ils, "takeoff": takeoff}[r]]
+            if missing:
+                roles = ", ".join(_MODEL_ROLES[r] for r in missing)
+                return {"ok": False, "error": f"режиму {mode} не хватает моделей: {roles}"}
             for name in (goal, ils, takeoff):
                 if name and not (self.root / name).exists():
                     return {"ok": False, "error": f"нет файла {name}"}
@@ -189,7 +237,9 @@ class InferApp:
                 cmd = [python_executable(), "-m", "autopilot", "mission", "--goal-checkpoint", goal]
                 if ils:
                     cmd += ["--ils-checkpoint", ils]
-                if takeoff:
+                # Политику взлёта подключаем только в режиме взлёта: иначе в миссии
+                # «с текущего места» она молча включалась бы на ВПП (IAS<=8, курс=ось).
+                if takeoff and mode == "takeoff":
                     cmd += ["--takeoff-checkpoint", takeoff]
                 cmd += _MODES[mode]
 
@@ -199,20 +249,25 @@ class InferApp:
                 cmd += ["--host", str(body.get("host") or "127.0.0.1"), "--transport", transport]
                 cmd += ["--xpc-port", str(port_val)] if transport == "xpc" else ["--port", str(port_val)]
 
-            if mode == "takeoff":
-                # Взлёт: геометрия ВПП вместо сценария захода.
+            if mode in _RWY_MODES:
+                # Ось ILS и высота порога: нужны не только взлёту, но и заходу в X-Plane
+                # (раньше `--rwy-hdg/--rwy-elev` уходили только в режим takeoff, и миссия
+                # в X-Plane считала ось по курсу 0° и порог на высоте 0 м).
                 for key, flag in (("rwy_hdg", "--rwy-hdg"), ("rwy_elev", "--rwy-elev")):
                     val = body.get(key)
                     if val not in (None, ""):
                         cmd += [flag, str(float(val))]
+            if is_goal or is_fly:
+                keys = (("alt", "--alt"), ("ias", "--ias"), ("hdg", "--hdg"))
+            elif mode in _SIM_SCENARIO_MODES:
+                # Сценарий встроенного симулятора; в X-Plane dist/lat/hdg не используются.
+                keys = (("dist", "--dist"), ("lat", "--lat"), ("hdg", "--hdg"), ("crosswind", "--crosswind"))
             else:
-                keys = (("alt", "--alt"), ("ias", "--ias"), ("hdg", "--hdg")) if (is_goal or is_fly) else (
-                    ("dist", "--dist"), ("lat", "--lat"), ("hdg", "--hdg"), ("crosswind", "--crosswind")
-                )
-                for key, flag in keys:
-                    val = body.get(key)
-                    if val not in (None, ""):
-                        cmd += [flag, str(float(val))]
+                keys = ()
+            for key, flag in keys:
+                val = body.get(key)
+                if val not in (None, ""):
+                    cmd += [flag, str(float(val))]
             cmd += ["--record", str(self.rec_path)]
 
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -292,14 +347,14 @@ pre{margin:0;white-space:pre-wrap;font-size:11.5px;max-height:240px;overflow:aut
   <h3>Подключение и запуск</h3>
   <label>Режим работы</label>
   <select id="rmode" onchange="syncMode()">
-   <option value="goal_control" selected>X-Plane: полёт (Высота / Скорость / Курс)</option>
-   <option value="goal_shadow">X-Plane: полёт (shadow, без управления)</option>
-   <option value="takeoff">X-Plane: взлёт с ВПП + миссия</option>
-   <option value="fly">Встроенный симулятор: полёт</option>
+   <option value="takeoff" selected>X-Plane: взлёт с ВПП + миссия (все 3 модели)</option>
+   <option value="control">X-Plane: миссия с текущего места (Goal + ILS)</option>
+   <option value="shadow">X-Plane: миссия, только расчёт команд (shadow)</option>
+   <option value="goal_control">X-Plane: полёт по задатчикам ALT/IAS/HDG (только Goal)</option>
+   <option value="goal_shadow">X-Plane: полёт по задатчикам, shadow (только Goal)</option>
    <option value="sim">Симулятор: полная миссия (без X-Plane)</option>
    <option value="mission">Симулятор: Mission + ILS</option>
-   <option value="shadow">X-Plane: миссия (shadow, только чтение)</option>
-   <option value="control">X-Plane: миссия (управление)</option>
+   <option value="fly">Симулятор: полёт по задатчикам (только Goal)</option>
   </select>
   <div id="modeHint" style="margin:6px 0 2px;color:var(--mu);line-height:1.35"></div>
   <label>Модель маршрута (Goal)</label><select id="goal"></select>
@@ -308,14 +363,16 @@ pre{margin:0;white-space:pre-wrap;font-size:11.5px;max-height:240px;overflow:aut
   </div>
   <div id="toWrap" style="display:none">
    <label>Модель взлёта (Takeoff)</label><select id="takeoff"></select>
-   <div class="row"><div><label>Курс ВПП, °</label><input id="rwyhdg" type="number" value="0"></div>
-    <div><label>Высота ВПП, м</label><input id="rwyelev" type="number" value="0"></div></div>
+  </div>
+  <div id="rwyWrap" style="display:none">
+   <div class="row"><div><label>Курс ВПП, ° (магнитный, ось)</label><input id="rwyhdg" type="number" value="0"></div>
+    <div><label>Высота ВПП, м MSL</label><input id="rwyelev" type="number" value="0"></div></div>
   </div>
   <div id="ilsParams" style="display:none">
-   <div class="row"><div><label>Удаление до торца, м</label><input id="dist" type="number" value="2000"></div>
-    <div><label>Боковое смещение, м</label><input id="lat" type="number" value="0"></div></div>
-   <div class="row"><div><label>Курс захода, °</label><input id="mhdg" type="number" value="0"></div>
-    <div><label>Боковой ветер, м/с</label><input id="crosswind" type="number" value="0"></div></div>
+   <div class="row"><div><label>Удаление до торца, м</label><input id="dist" type="number" value="4800"></div>
+    <div><label>Боковое смещение, м</label><input id="lat" type="number" value="220"></div></div>
+   <div class="row"><div><label>Начальное отклонение курса, °</label><input id="mhdg" type="number" value="-25"></div>
+    <div><label>Боковой ветер, м/с</label><input id="crosswind" type="number" value="3"></div></div>
   </div>
   <div id="xpWrap">
    <label>Канал X-Plane</label>
@@ -401,25 +458,28 @@ pre{margin:0;white-space:pre-wrap;font-size:11.5px;max-height:240px;overflow:aut
  </div>
 </main><script>
 const $ = id => document.getElementById(id);
-let ck = {}, randTimer = null;
+let ck = {}, defs = {}, randTimer = null;
 function syncMode(){
   const m = $("rmode").value;
   const isGoal = (m === "goal_control" || m === "goal_shadow");
   const isFly = (m === "fly");
   const mission = !isGoal && !isFly;
+  const needsRwy = (m === "takeoff" || m === "control" || m === "shadow");
+  const simScenario = (m === "sim" || m === "mission");
   $("ilsWrap").style.display = mission ? "block" : "none";
   $("toWrap").style.display = (m === "takeoff") ? "block" : "none";
-  $("ilsParams").style.display = mission ? "block" : "none";
-  $("xpWrap").style.display = (m === "sim" || m === "mission" || m === "fly") ? "none" : "block";
+  $("rwyWrap").style.display = needsRwy ? "block" : "none";
+  $("ilsParams").style.display = simScenario ? "block" : "none";
+  $("xpWrap").style.display = (simScenario || isFly) ? "none" : "block";
   const hints = {
-    goal_control: "Только модель Goal: полёт по задатчикам ALT / IAS / HDG. ILS и взлёт в этом режиме не используются.",
+    takeoff: "X-Plane: взлёт с ВПП (Takeoff) -> 120 м AGL -> маршрут (Goal) -> заход ILS (модель ILS) -> посадка. Нужны все три модели; поставь самолёт на ВПП, курс/высота ВПП — ось и порог (магнитный курс, м MSL).",
+    control: "X-Plane, миссия с текущего места (без взлёта): Goal + ILS. Курс/высота ВПП — ось ILS и глиссада. Чтобы начать со взлёта, выбери режим «взлёт с ВПП».",
+    shadow: "X-Plane, миссия без управления (только расчёт команд в лог): Goal + ILS, ось по курсу/высоте ВПП.",
+    goal_control: "Только модель Goal: полёт по задатчикам ALT / IAS / HDG (X-Plane, управление). ILS и взлёт не используются.",
     goal_shadow: "Только модель Goal, без управления (расчёт команд). ILS и взлёт не используются.",
-    takeoff: "Взлёт (Takeoff) с полосы -> 120 м AGL -> маршрут (Goal) -> ILS (посадка). Нужны все три модели и курс/высота ВПП.",
-    fly: "Встроенный симулятор: только модель Goal.",
-    sim: "Встроенный симулятор миссии: Goal + ILS. Взлёта здесь нет (он только в X-Plane).",
-    mission: "Встроенный симулятор Mission + ILS: нужны Goal и ILS.",
-    shadow: "X-Plane, миссия без управления: Goal + ILS.",
-    control: "X-Plane, миссия: Goal + ILS. Чтобы начать со взлёта, выбери режим «взлёт с ВПП» выше."
+    sim: "Встроенный симулятор: полная миссия маршрут -> захват ILS -> посадка (Goal + ILS). Параметры сценария (удаление/смещение/курс/ветер) — ниже.",
+    mission: "Встроенный симулятор: Mission + ILS (то же, что «полная миссия»).",
+    fly: "Встроенный симулятор: только модель Goal, полёт по задатчикам ALT / IAS / HDG."
   };
   $("modeHint").textContent = hints[m] || "";
   const mcp = $("mcpCard"); if(mcp) mcp.style.display = (isGoal || isFly) ? "block" : "none";
@@ -444,11 +504,12 @@ function toggleRand(){
     randTimer = setInterval(randTargets, 25000);
   }
 }
-function fill(sel, items){
+function fill(sel, items, pref){
   const el = $(sel), prev = el.value;
   el.innerHTML = "";
   (items||[]).forEach(v=>{const o=document.createElement("option");o.value=v;o.textContent=v;el.appendChild(o);});
   if(prev && [...el.options].some(o=>o.value===prev)) el.value = prev;
+  else if(pref && [...el.options].some(o=>o.value===pref)) el.value = pref;
 }
 function fmt(v, d){ return (v===undefined||v===null||!Number.isFinite(Number(v))) ? "—" : Number(v).toFixed(d); }
 function setBar(bId, vId, val, isThr){
@@ -476,8 +537,9 @@ async function poll(){
     $("pill").className = "pill " + (s.running ? "ok" : "bad");
     $("mode").textContent = s.mode;
     $("elapsed").textContent = s.running ? s.elapsed + " s" : "";
-    if(s.checkpoints){ const j = JSON.stringify(s.checkpoints); if(j !== JSON.stringify(ck)){ ck = s.checkpoints;
-      fill("goal", ck.goal); fill("ils", ck.ils); fill("takeoff", ck.takeoff || []); } }
+    if(s.checkpoints){ const j = JSON.stringify(s.checkpoints) + JSON.stringify(s.defaults || {});
+      if(j !== JSON.stringify(ck) + JSON.stringify(defs)){ ck = s.checkpoints; defs = s.defaults || {};
+      fill("goal", ck.goal, defs.goal); fill("ils", ck.ils, defs.ils); fill("takeoff", ck.takeoff || [], defs.takeoff); } }
     const t = s.telemetry || {};
     $("phasePill").textContent = t.phase || "—";
     $("kAlt").textContent = t.h !== undefined ? fmt(t.h, 1) + " м" : "—";
@@ -507,10 +569,11 @@ async function post(url, body){
 $("start").onclick = () => {
   const m = $("rmode").value;
   const mission = !(m === "goal_control" || m === "goal_shadow" || m === "fly");
+  const needsRwy = (m === "takeoff" || m === "control" || m === "shadow");
   post("api/start", {goal_checkpoint:$("goal").value, ils_checkpoint: mission ? $("ils").value : "",
     takeoff_checkpoint: (m === "takeoff") ? $("takeoff").value : "",
-    rwy_hdg: (m === "takeoff") ? $("rwyhdg").value : "",
-    rwy_elev: (m === "takeoff") ? $("rwyelev").value : "",
+    rwy_hdg: needsRwy ? $("rwyhdg").value : "",
+    rwy_elev: needsRwy ? $("rwyelev").value : "",
     mode:m, transport:$("transport").value, host:$("host").value, port:$("port").value,
     alt:$("alt").value, ias:$("ias").value,
     hdg: mission ? $("mhdg").value : $("hdg").value,

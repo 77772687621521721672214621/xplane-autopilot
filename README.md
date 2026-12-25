@@ -49,12 +49,22 @@ python -m autopilot sim     # Быстрый дымовой тест физик�
 # Пульт полёта в X-Plane (локально на ПК, http://127.0.0.1:1489)
 python -m autopilot infer
 
+# Полная миссия в X-Plane 11 одной командой (взлёт -> маршрут -> ILS -> посадка)
+python -m autopilot mission --goal-checkpoint models/cruise.pt \
+  --ils-checkpoint models/ils_landing.pt --takeoff-checkpoint models/takeoff.pt \
+  --rwy-hdg 265 --rwy-elev 545 --xplane --control --transport xpc --xpc-port 49009
+
 # Веб-пульт обучения (на сервере с GPU, http://127.0.0.1:8080)
 python -m autopilot web --host 0.0.0.0 --port 8080
 
 # Консольный TUI
 python -m autopilot tui
 ```
+
+Готовые финальные модели — ровно три, в `models/`: `takeoff.pt` (взлёт), `cruise.pt` (маршрут
+по задатчикам ALT/IAS/HDG), `ils_landing.pt` (заход, выравнивание, касание). Пульт `infer`
+подставляет их по умолчанию и не запускает режим, если нужной модели не хватает.
+Подробная инструкция по запуску — [docs/RUN_INFERENCE_RU.md](docs/RUN_INFERENCE_RU.md).
 
 ---
 
@@ -98,7 +108,7 @@ python -m autopilot eval \
   --device cuda:0
 
 # Подключение к X-Plane 11 через XPlaneConnect с живыми задатчиками
-python -m autopilot bridge --checkpoint goal_best_07156.pt --transport xpc --xpc-port 49009 --control --alt 1000 --ias 55 --hdg 67
+python -m autopilot bridge --checkpoint models/cruise.pt --transport xpc --xpc-port 49009 --control --alt 1000 --ias 55 --hdg 67
 ```
 
 ---
