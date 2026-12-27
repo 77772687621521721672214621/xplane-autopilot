@@ -1,4 +1,4 @@
-# Руководство пользователя
+# Руководство по обучению и CLI
 
 ## 1. Установка и проверка
 
@@ -24,17 +24,17 @@ source .venv/bin/activate
 ```bash
 python -m autopilot check   # Проверка PyTorch, CUDA и совместимости с GPU
 python -m autopilot test    # Модульные тесты (tests/)
-python -m autopilot sim     # Быстрая проверка физики и среды
+python -m autopilot sim     # Быстрая проверка 6-DoF физики и среды
 ```
 
 ---
 
-## 2. Консольный интерфейс (TUI)
+## 2. Консольный интерфейс обучения (TUI)
 
 Запуск:
 
 ```bash
-python -m autopilot         # или python -m autopilot tui
+python -m autopilot         # или python -m autopilot tui (или ./scripts/tui.sh)
 ```
 
 Управление с клавиатуры (`?` открывает справку внутри интерфейса):
@@ -46,7 +46,7 @@ python -m autopilot         # или python -m autopilot tui
 | `p` | Пауза / продолжение (срабатывает после текущего обновления PPO) |
 | `x` / `X` | Плавная остановка с сохранением `latest.pt` |
 | `K` | Принудительное завершение (`kill -9`, с подтверждением, без сохранения) |
-| `e` | Запустить оценку (eval) сейчас |
+| `e` | Запустить оценку (`eval`) сейчас |
 | `c` | Сохранить чекпоинт сейчас |
 | `[` / `]` | Понизить / повысить этап curriculum |
 | `a` | Включить / выключить auto-curriculum |
@@ -55,7 +55,7 @@ python -m autopilot         # или python -m autopilot tui
 ### Вкладки TUI
 
 1. **Dashboard** — прогресс, скорость (`steps/s`), ETA, текущий этап, графики потерь, энтропия, KL, история наград и последние события.
-2. **Config** — параметры запуска. `Enter` — редактировать, `Space` — переключить флаг, `d` — сбросить к значению по умолчанию. Параметры со звёздочкой (`*`) применяются на лету к запущенному обучению.
+2. **Config** — параметры запуска. `Enter` — редактировать, `Space` — переключить флаг, `d` — сбросить по умолчанию. Параметры со звёздочкой (`*`) применяются на лету к запущенному обучению.
 3. **Curriculum** — этапы обучения и последний результат оценки. `Enter` — переключиться на выбранный этап.
 4. **Eval** — метрики оценки по этапам (успех, выживаемость, ошибки по высоте, скорости и курсу).
 5. **Runs** — список запусков в `runs/`. `Enter` — подключиться, `R` — продолжить с `latest.pt`, `N` — создать новый.
@@ -65,27 +65,28 @@ python -m autopilot         # или python -m autopilot tui
 
 ---
 
-## 3. Веб-пульт
+## 3. Веб-пульт обучения
 
 ```bash
 python -m autopilot web --host 0.0.0.0 --port 8080
+# или ./scripts/web.sh
 ```
 
-Для режима только инференса (без вкладок обучения):
+Для режима без вкладок обучения:
 
 ```bash
 python -m autopilot web --host 0.0.0.0 --port 8080 --no-train
 ```
 
-На вкладке дашборда веб-пульта есть подсказки по весам наград: система анализирует последние `reward_terms` из `metrics.jsonl` и предлагает небольшие корректировки в пределах `REWARD_BOUNDS`. Они не применяются автоматически — изменения отправляются только по нажатию кнопки.
+На вкладке дашборда веб-пульта есть подсказки по весам наград (`autopilot/rl/forecast.py`): система анализирует последние `reward_terms` из `metrics.jsonl` и предлагает небольшие корректировки в пределах `REWARD_BOUNDS`. Они не применяются автоматически — изменения отправляются только по нажатию кнопки.
 
 ---
 
 ## 4. Запуск из командной строки (без UI)
 
 ```bash
-# Обучение
-python -m autopilot train --run-name myrun --device cuda:0 --start-stage 1 --total-timesteps 5000000
+# Обучение PPO (задачи: --task goal | ils | takeoff)
+python -m autopilot train --run-name myrun --task goal --device cuda:0 --start-stage 1 --total-timesteps 5000000
 
 # Продолжение обучения
 python -m autopilot train --run-name myrun --resume auto
@@ -96,19 +97,19 @@ python -m autopilot eval --checkpoint runs/myrun/checkpoints/latest.pt --stages 
 # Оценка в условиях задержки канала X-Plane (2 такта = 80 мс при 25 Гц)
 python -m autopilot eval --checkpoint runs/myrun/checkpoints/best.pt --stages 5 6 --eval-delay 2
 
-# Разложение разрыва сложности между этапами по рычагам (допуск / DR / сценарии)
-python scripts/diag_stage_gap.py --checkpoint runs/myrun/checkpoints/best.pt --stages 5 6
-
-# Аудит выполнимости целей curriculum и eval-наборов
-python scripts/audit_goals.py
+# Behavioral Cloning по JSONL-логу из X-Plane
+python -m autopilot bc --data artifacts/flights/flight.jsonl --checkpoint models/cruise.pt
 
 # Сравнение двух чекпоинтов на Sim-to-Real сценариях
 python -m autopilot compare --a runs/a/checkpoints/best.pt --b runs/b/checkpoints/best.pt
 
-# Бенчмарк посадки: PPO против PID
-python -m autopilot bench --checkpoint runs/myrun/checkpoints/best.pt
+# Стресс-бенчмарк посадки: PPO против классического PID
+python -m autopilot bench --checkpoint models/ils_landing.pt
 
-# Построение графиков из JSONL-лога
+# Быстрый полёт goal-политики во встроенном симуляторе
+python -m autopilot fly --checkpoint models/cruise.pt
+
+# Построение PNG-графиков из JSONL-лога
 python -m autopilot plot --log runs/myrun/metrics.jsonl
 ```
 
@@ -120,15 +121,33 @@ python -m autopilot plot --log runs/myrun/metrics.jsonl
 
 ---
 
-## 5. Мост к X-Plane 11 и миссии
+## 5. Вспомогательные скрипты (`scripts/`)
 
-Подключение к X-Plane 11 по UDP (`RREF` или плагин `XPlaneConnect`). По умолчанию используется безопасный режим наблюдения `--shadow` (только чтение телеметрии без отправки управляющих воздействий):
+| Скрипт | Назначение |
+|---|---|
+| `scripts/install_p100.sh` | Установка окружения и `torch==2.14.1` (CUDA 12.6) для NVIDIA Tesla P100 (`sm_60`). |
+| `scripts/check_debian_p100.sh` | Диагностика Debian-сервера с P100 (драйвер NVIDIA, `persistenced`, Python, PyTorch). |
+| `scripts/silence_xpc_log.sh` | Перенаправление `XPCLog.txt` плагина XPlaneConnect в `/dev/null` (с бэкапом `.bak`). |
+| `scripts/sync_server.sh` | Безопасная синхронизация проекта на сервер по SSH без перезаписи `.venv` и `runs/`. |
+| `scripts/train_headless.sh` | Запуск фонового обучения без UI (не обрывается при закрытии терминала). |
+| `scripts/tui.sh` | Быстрый запуск TUI-монитора из любой директории. |
+| `scripts/web.sh` | Проверка окружения и запуск локального веб-пульта обучения. |
+| `scripts/audit_goals.py` | Проверка целей curriculum и eval-наборов на энергетическую выполнимость. |
+| `scripts/bench_speed.py` | Профилирование скорости PPO-пайплайна с разбивкой по фазам. |
+
+---
+
+## 6. Мост к X-Plane 11 и миссии
+
+Для штатных полётов используйте единый веб-кокпит `python -m autopilot infer` (см. [RUN_INFERENCE_RU.md](RUN_INFERENCE_RU.md)).
+
+Низкоуровневый CLI-мост (по умолчанию безопасный режим `--shadow` без захвата управления):
 
 ```bash
-python -m autopilot bridge --checkpoint runs/myrun/checkpoints/best.pt --shadow
+python -m autopilot bridge --checkpoint models/cruise.pt --shadow
 ```
 
-Для запуска полного сценария полёта (`Goal → ILS → Rollout`) используется диспетчер миссий:
+CLI-диспетчер миссии (встроенный 6-DoF симулятор или прямой запуск в X-Plane 11):
 
 ```bash
 python -m autopilot mission -h
@@ -136,7 +155,7 @@ python -m autopilot mission -h
 
 ---
 
-## 6. Структура папки запуска (`runs/<name>/`)
+## 7. Структура папки запуска (`runs/<name>/`)
 
 - `command.txt` — точная команда запуска (дописывается при каждом resume).
 - `config.json` — параметры последнего запуска.
@@ -152,22 +171,22 @@ python -m autopilot mission -h
 
 ---
 
-## 7. Частые проблемы
+## 8. Частые проблемы
 
 | Симптом | Что делать |
 |---|---|
 | Статус `CRASHED` | Откройте вкладку **Logs** (`6`) или файл `runs/<name>/train.log` — там будет traceback. |
 | `torch.cuda.is_available()` возвращает `False` | Проверьте драйвер NVIDIA и соответствие версии PyTorch вашей CUDA. |
-| `no kernel image is available` | Установлен PyTorch новее `2.14` без поддержки Pascal (`sm_60`). Переустановите `torch==2.14.1` с `cu126`. |
+| `no kernel image is available` | Установлен PyTorch новее `2.14` без поддержки Pascal (`sm_60`). Переустановите `torch==2.14.1` с `cu126` (`./scripts/install_p100.sh`). |
 | Не хватает памяти (OOM) | Уменьшите `num_envs` или `minibatch_size`. |
 | `Loss` стал `NaN` | Остановите обучение, уменьшите `lr`, проверьте `entropy` и `approx_kl`. |
-| Этап не переключается сам | Порог перехода — `min(advance_success, 0.9 * потолок этапа)` (таблица `STAGE_CEILING` в `autopilot/rl/config.py`); лог пишет «не хватает X». Если политика у потолка — пересчитайте потолок через `python scripts/diag_stage_gap.py --stages 5 6 7`, иначе переключите этап вручную клавишей `]`. |
+| Этап не переключается сам | Порог перехода — `min(advance_success, 0.9 * потолок этапа)` (таблица `STAGE_CEILING` в `autopilot/rl/config.py`); лог пишет «не хватает X». При необходимости переключите этап вручную клавишей `]`. |
 | Битые символы рамок в TUI | Используйте UTF-8 локаль (`LANG=en_US.UTF-8`). |
 | Ошибка «Terminal too small» | Увеличьте окно терминала (минимум `72×20`). |
 
 ---
 
-## 8. Графики обучения в веб-пульте
+## 9. Графики обучения в веб-пульте
 
 ![Графики обучения p7_trim_0607](assets/p7_trim_training.png)
 
@@ -181,5 +200,5 @@ python -m autopilot mission -h
 | **Ошибка курса (`\|ΔHDG\|, °`)** | `hdg_err_deg` | Средняя абсолютная ошибка по курсу. |
 | **Энтропия политики (`entropy`)** | `entropy` | Мера случайности действий (`-2.8…-1.5` — нормальная фокусировка; резкий рост к `0` и выше — «взрыв» шума, политика теряет управление). |
 | **KL шага PPO (`approx_kl`)** | `approx_kl` | Величина изменения политики за один апдейт. Ориентир — около `target_kl` (`0.01`). Значение `< 0.001` при активном `adapt_lr` говорит об очень малом шаге, `> 0.03` — о слишком агрессивном. |
-| **Тайминги апдейта (`мс`)** | `rollout_ms`, `update_ms` | Время сбора rollout на GPU и время PPO-обновления весов за один апдейт. Используется для контроля производительности (при `--separate-vf` `update_ms` выше примерно в 1.5 раза). |
+| **Тайминги апдейта (`мс`)** | `rollout_ms`, `update_ms` | Время сбора rollout на GPU и время PPO-обновления весов за один апдейт. При `--separate-vf` `update_ms` выше примерно в 1.5 раза. |
 | **Eval: общий score и по этапам** | `score`, `results[stage].success` | Общий средний `eval score` (жирная зелёная линия) и доля успешных эпизодов по каждому этапу `s1…s7` (цветные линии). Главный критерий реального качества политики. |
