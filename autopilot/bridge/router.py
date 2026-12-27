@@ -37,8 +37,8 @@ from .mission import (
     MissionPilot,
     _agl,
     compute_ils_geometry_scalar,
-    safety_limits,
 )
+from ..sim.ils_env import TDZ_N_M
 from .runways import (
     RunwayEnd,
     RunwayFrame,
@@ -56,7 +56,6 @@ from .xplane import (
     BridgeConfig,
     ControlSmoother,
     XPlaneClient,
-    check_safety_envelope,
     make_udp_client,
     no_telemetry_hint,
     telemetry_jump,
@@ -169,7 +168,6 @@ class AutopilotRouter:
         self.ap_engaged: bool = False
         self.engaged_at: float = 0.0
         self.action_name: str = ""
-        self.safety_enabled: bool = True
         self.targets: Dict[str, Optional[float]] = {"alt": 1000.0, "ias": 46.0, "hdg": None}
         self.route_latlon: List[List[float]] = []
         self.land_after_route: bool = True
@@ -577,12 +575,6 @@ class AutopilotRouter:
                 self._log(f"режим -> {act}")
             return {"ok": True, "ap_engaged": self.ap_engaged, "action": self.action_name, "targets": dict(self.targets)}
 
-    def set_safety(self, enabled: bool) -> Dict[str, Any]:
-        with self._lock:
-            self.safety_enabled = bool(enabled)
-            self._log(f"аварийный конверт: {'ON' if self.safety_enabled else 'OFF'}")
-            return {"ok": True, "safety": self.safety_enabled}
-
     def set_recording(self, enabled: bool) -> Dict[str, Any]:
         with self._lock:
             if enabled and self._record_fp is None:
@@ -656,7 +648,11 @@ class AutopilotRouter:
                 "elapsed": round(now - self.engaged_at, 1) if self.ap_engaged else 0.0,
                 "action": self.action_name,
                 "phase": self.pilot.phase.value if self.pilot is not None else "STANDBY",
-                "safety": self.safety_enabled,
+                "landing_active": bool(self.pilot is not None and (
+                    self.pilot.landing or self.pilot.phase in (
+                        MissionPhase.ILS_APPROACH, MissionPhase.FLARE, MissionPhase.ROLLOUT
+                    )
+                )),
                 "recording": self._record_fp is not None,
                 "land_after_route": self.land_after_route,
                 "models_ready": self._models_loaded,
@@ -764,32 +760,34 @@ class AutopilotRouter:
             cmd_raw = list(sent)
 
             if self.ap_engaged and self.pilot is not None:
-                min_agl, min_ias = safety_limits(self.pilot.phase, on_ground, self.pilot.cfg)
-                si_safety = dict(si, h=agl)
-                reason = (check_safety_envelope(si_safety, min_h=min_agl, min_ias=min_ias)
-                          if self.safety_enabled else None)
-                if reason:
-                    self.alert = f"Аварийный сброс AP: {reason}"
-                    self._log(self.alert)
-                    self._safe_release_controls()
-                else:
-                    cmd_raw, phase = self.pilot.step_command(si, n_pos, e_pos, on_ground)
-                    phase_str = phase.value
-                    if phase_str != self._last_logged_phase:
-                        self._last_logged_phase = phase_str
-                        self._log(f"фаза -> {phase_str}")
-                    sent = list(self.smoother.update(cmd_raw[0], cmd_raw[1], cmd_raw[2], cmd_raw[3]))
-                    self._client.send_controls(
-                        sent[0], sent[1], sent[2],
-                        throttle_action(sent[3], self.bridge_cfg.throttle_idle, self.bridge_cfg.throttle_gamma),
-                    )
-                    brake_t = (0.7 if (phase in (MissionPhase.ROLLOUT, MissionPhase.LANDED) and on_ground
-                                       and float(si["ias"]) < float(self.pilot.cfg.rollout_brake_below_ms)) else 0.0)
-                    self._brake += max(-1.5 * self.dt, min(1.5 * self.dt, brake_t - self._brake))
-                    self._client.set_brakes(self._brake)
+                cmd_raw, phase = self.pilot.step_command(si, n_pos, e_pos, on_ground)
+                phase_str = phase.value
+                if phase_str != self._last_logged_phase:
+                    self._last_logged_phase = phase_str
+                    self._log(f"фаза -> {phase_str}")
+                sent = list(self.smoother.update(cmd_raw[0], cmd_raw[1], cmd_raw[2], cmd_raw[3]))
+                self._client.send_controls(
+                    sent[0], sent[1], sent[2],
+                    throttle_action(sent[3], self.bridge_cfg.throttle_idle, self.bridge_cfg.throttle_gamma),
+                )
+                brake_t = (0.7 if (phase in (MissionPhase.ROLLOUT, MissionPhase.LANDED) and on_ground
+                                   and float(si["ias"]) < float(self.pilot.cfg.rollout_brake_below_ms)) else 0.0)
+                self._brake += max(-1.5 * self.dt, min(1.5 * self.dt, brake_t - self._brake))
+                self._client.set_brakes(self._brake)
             else:
                 # В Standby держим smoother на текущем положении штурвала — включение будет без рывка
                 self.smoother.reset(*si["ctrl"])
+
+            # Реальные огни PAPI (стандарт ИКАО 3.0° слева направо: 2.50 / 2.83 / 3.17 / 3.50° -> ⚪⚪🔴🔴 на глиссаде)
+            dist_tdz = TDZ_N_M - n_pos
+            agl_rwy = max(0.0, float(si["h"]) - rwy_elev)
+            papi_angle = round(math.degrees(math.atan2(agl_rwy, dist_tdz)), 2) if dist_tdz > 20.0 else None
+            papi_lights = (
+                ["W" if papi_angle > thr else "R" for thr in (2.50, 2.83, 3.17, 3.50)]
+                if papi_angle is not None else None
+            )
+            rwy_w = self.runway.width_m if self.runway is not None else 45.0
+            papi_pos = [round(float(TDZ_N_M), 1), round(-(0.5 * rwy_w + 15.0), 1)]
 
             rad2deg = 180.0 / math.pi
             self._last_telemetry = {
@@ -812,6 +810,9 @@ class AutopilotRouter:
                 "loc_dot": round(loc_dot, 3),
                 "gs_dot": round(gs_dot, 3),
                 "gs_err": round(gs_err, 1),
+                "papi_angle": papi_angle,
+                "papi_lights": papi_lights,
+                "papi_pos": papi_pos,
                 "elev": round(float(sent[0]), 3),
                 "ail": round(float(sent[1]), 3),
                 "rud": round(float(sent[2]), 3),

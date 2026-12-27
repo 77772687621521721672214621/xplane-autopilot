@@ -171,18 +171,21 @@ class AutopilotRouterTests(unittest.TestCase):
             self.assertEqual(router.runway.ref, "USCC/27")
             router.close()
 
-    def test_safety_breach_disengages_ap_to_standby(self):
+    def test_papi_lights_computed_on_approach_without_safety_abort(self):
         with tempfile.TemporaryDirectory() as tmp:
             router, client = self._make_router(tmp)
             router.step_once()
-            router.command({"action": "fly", "alt": 900, "ias": 46})
-            self.assertTrue(router.ap_engaged)
-            # Сваливание (IAS < 22 м/с -> 35 kt ~ 18 м/с)
-            client.raw["ias_kt"] = 35.0
+            router.command({"action": "land"})
+            # Самолёт на глиссаде ~3.0°: dist_tdz ~ 4300 м -> h_agl ~ 225 м -> PAPI: 2 белых, 2 красных
+            client.raw["h"] = 234.0 + 225.0
+            client.raw["agl_m"] = 225.0
+            client.raw["ias_kt"] = 35.0      # низкая скорость не сбрасывает AP (safety убрана)
             router.step_once()
-            self.assertFalse(router.ap_engaged)
-            self.assertFalse(client.override)
-            self.assertIn("near stall", router.alert)
+            self.assertTrue(router.ap_engaged)
+            snap = router.snapshot()
+            self.assertTrue(snap["landing_active"])
+            self.assertEqual(snap["telemetry"]["papi_lights"], ["W", "W", "R", "R"])
+            self.assertIsNotNone(snap["telemetry"]["papi_pos"])
             router.close()
 
     def test_waypoint_click_and_route_command(self):

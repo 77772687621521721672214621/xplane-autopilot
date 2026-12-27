@@ -79,19 +79,23 @@ canvas{display:block;width:100%;background:#060a0f;border:1px solid var(--bd);bo
 .search-item{display:flex;justify-content:space-between;background:#0c121b;border:1px solid var(--bd);
 border-radius:6px;padding:5px 8px;cursor:pointer;font-size:11.5px;font-family:ui-monospace,monospace}
 .search-item:hover{border-color:var(--ac)}
+.papi-box{background:var(--panel2);border:1px solid var(--bd);border-radius:8px;padding:7px 9px;display:none}
+.papi-box.show{display:block}
+.papi-lamps{display:flex;justify-content:space-around;align-items:center;margin:6px 0 4px}
+.papi-lamp{width:18px;height:18px;border-radius:50%;background:#1e293b;border:1px solid #334155}
+.papi-lamp.W{background:#f8fafc;border-color:#fff;box-shadow:0 0 10px rgba(248,250,252,.85)}
+.papi-lamp.R{background:#ef4444;border-color:#fca5a5;box-shadow:0 0 10px rgba(239,68,68,.9)}
 pre{margin:0;white-space:pre-wrap;font-size:11px;max-height:180px;overflow:auto;color:#9fb0c3;
 background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px;font-family:ui-monospace,monospace}
-.hint{font-size:11px;color:var(--mu);margin-top:6px;line-height:1.35}
 </style></head><body>
 <header>
  <h1>X-Plane Autopilot</h1>
  <span id="connPill" class="pill bad">X-Plane: нет связи</span>
- <button id="btnApMaster" class="bad" onclick="toggleAp()" title="Горячая клавиша: Esc для отключения">AP MASTER: OFF</button>
+ <button id="btnApMaster" class="bad" onclick="toggleAp()">AP MASTER: OFF</button>
  <span id="phasePill" class="pill">STANDBY</span>
  <span id="elapsed" style="color:var(--mu);font-family:ui-monospace,monospace;font-size:12px"></span>
  <span style="flex:1"></span>
  <button id="btnUnits" class="sec sm" onclick="toggleUnits()">Ед: м / м/с</button>
- <button id="btnSafe" class="sec sm" onclick="toggleSafety()" title="Аварийный сброс при сваливании/крене">SAFE: ON</button>
  <button id="btnRec" class="sec sm" onclick="toggleRecord()">● REC</button>
  <button class="sec sm" onclick="$('connBar').classList.toggle('show')">⚙ Канал</button>
 </header>
@@ -132,7 +136,7 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
    </div>
    <label style="display:flex;align-items:center;gap:7px;margin-top:8px;cursor:pointer;color:var(--fg);font-size:12px">
     <input id="landAfter" type="checkbox" checked style="width:auto;margin:0">
-    Автопосадка после маршрута (взлёт → точки → посадка)
+    Автопосадка после маршрута
    </label>
 
    <label id="lblAlt">Высота, м MSL</label>
@@ -149,21 +153,20 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
     <button onclick="bump('ias',1)">+</button>
    </div>
 
-   <label>Курс (HDG), ° магн. (пусто = держать текущий)</label>
+   <label>Курс (HDG), ° магн.</label>
    <div class="stepper">
     <button onclick="bump('hdg',-1)">−10°</button>
     <input id="hdg" type="number" step="1" placeholder="авто" onchange="pushTargets()">
     <button onclick="bump('hdg',1)">+10°</button>
-    <button onclick="$('hdg').value='';pushTargets()" title="Держать текущий курс">Авто</button>
+    <button onclick="$('hdg').value='';pushTargets()">Авто</button>
    </div>
-   <div class="hint">Задатчики применяются <b>на лету</b>. Клавиша <b>Esc</b> мгновенно отключает AP (Standby).</div>
   </div>
 
   <div class="card">
    <h3>Полоса (apt.dat) <button class="sec sm" onclick="selectRunway('AUTO')">Авто</button></h3>
    <div class="rwy-box">
-    <div class="rwy-title" id="rwyTitle">Определение по X-Plane...</div>
-    <div class="rwy-sub" id="rwySub">Подключите X-Plane — ближайшая ВПП найдётся сама</div>
+    <div class="rwy-title" id="rwyTitle">—</div>
+    <div class="rwy-sub" id="rwySub">Нет данных</div>
    </div>
    <div class="chips" id="nearbyChips"></div>
    <label>Поиск полосы (ICAO / название / номер)</label>
@@ -187,15 +190,24 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
    <div class="nd-wrap">
     <div>
      <canvas id="ndCanvas"></canvas>
-     <div class="row" style="margin-top:7px;flex-wrap:wrap">
-      <span class="hint" style="margin:0;flex:2;min-width:170px">Клик по карте — добавить точку маршрута</span>
-      <button class="sec sm" style="flex:0 0 auto" onclick="makeCircuit('left')" title="Построить левый круг над ВПП с автопосадкой">↻ Круг (Взлёт→Посадка)</button>
+     <div class="row" style="margin-top:7px;flex-wrap:wrap;justify-content:flex-end">
+      <button class="sec sm" style="flex:0 0 auto" onclick="makeCircuit('left')">↻ Круг</button>
       <button class="sec sm" style="flex:0 0 auto" onclick="popWp()">↩ Убрать</button>
       <button class="sec sm" style="flex:0 0 auto" onclick="clearWp()">✕ Очистить</button>
      </div>
     </div>
     <div style="display:flex;flex-direction:column;gap:8px">
      <canvas id="ilsCanvas"></canvas>
+     <div id="papiBox" class="papi-box">
+      <div class="row"><span class="lbl" style="font-size:10.5px;color:var(--mu);text-transform:uppercase">PAPI (3.0°)</span><span id="papiAng" class="sub" style="text-align:right">—</span></div>
+      <div class="papi-lamps">
+       <div id="papi0" class="papi-lamp"></div>
+       <div id="papi1" class="papi-lamp"></div>
+       <div id="papi2" class="papi-lamp"></div>
+       <div id="papi3" class="papi-lamp"></div>
+      </div>
+      <div id="papiPos" class="sub" style="font-size:10.5px;color:var(--mu)">—</div>
+     </div>
      <div class="kpi" style="flex:1">
       <div class="lbl">Заход / ВПП</div>
       <div class="val" id="kDist" style="font-size:16px">—</div>
@@ -301,7 +313,6 @@ async function makeCircuit(side){
   if(r.ok){ $("landAfter").checked = true; }
 }
 function toggleAp(){ post("api/ap", {engaged: !(lastState && lastState.ap_engaged)}); }
-function toggleSafety(){ post("api/safety", {enabled: !(lastState && lastState.safety)}); }
 function toggleRecord(){ post("api/record", {enabled: !(lastState && lastState.recording)}); }
 function selectRunway(ref){ $("searchRes").innerHTML=""; $("rwySearch").value=""; post("api/runway", {rwy: ref}); }
 function applyConn(){
@@ -340,6 +351,14 @@ window.addEventListener("keydown", e => {
     post("api/ap", {engaged: false});
   }
 });
+
+// Масштабирование карты колёсиком мыши
+$("ndCanvas").addEventListener("wheel", e => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 0.85 : 1.18;
+  ndRangeKm = Math.max(1.0, Math.min(50.0, +(ndRangeKm * factor).toFixed(2)));
+  if(lastState) drawND(lastState);
+}, {passive: false});
 
 // Клик по 2D-карте -> добавить waypoint
 $("ndCanvas").addEventListener("click", e => {
@@ -399,6 +418,16 @@ function drawND(s){
   ctx.strokeStyle = "#e2e8f0"; ctx.lineWidth = Math.max(4*dpr, 45*scale);
   ctx.beginPath(); ctx.moveTo(rx0, ry0); ctx.lineTo(rx1, ry1); ctx.stroke();
   ctx.fillStyle = "#38bdf8"; ctx.fillText(s.runway ? s.runway.ref : "RWY", rx0 + 6*dpr, ry0 + 4*dpr);
+
+  // Реальное положение огней PAPI слева от ВПП у TDZ во время посадки
+  if(s.landing_active && t.papi_pos && t.papi_lights){
+    const [pN, pE] = t.papi_pos;
+    for(let i = 0; i < 4; i++){
+      const [lx, ly] = toXY(pN, pE - (3 - i) * 14);
+      ctx.fillStyle = t.papi_lights[i] === "W" ? "#ffffff" : "#ef4444";
+      ctx.beginPath(); ctx.arc(lx, ly, 2.8*dpr, 0, Math.PI*2); ctx.fill();
+    }
+  }
 
   // Точка входа в створ (GATE)
   if(s.gate_local){
@@ -512,8 +541,6 @@ function render(s){
   $("phasePill").className = "pill " + (s.ap_engaged ? "ac" : "warn");
   $("elapsed").textContent = s.ap_engaged ? `${s.elapsed}s` : "";
 
-  $("btnSafe").textContent = s.safety ? "SAFE: ON" : "SAFE: OFF";
-  $("btnSafe").className = "sm " + (s.safety ? "sec" : "warn");
   $("btnRec").textContent = s.recording ? "● REC ON" : "● REC";
   $("btnRec").className = "sm " + (s.recording ? "bad" : "sec");
 
@@ -565,6 +592,21 @@ function render(s){
   $("kAgl").textContent = t.agl !== undefined ? (aviationUnits ? `AGL ${fmt(t.agl_ft,0)} ft` : `AGL ${fmt(t.agl,1)} м`) : "AGL —";
   $("kThr").textContent = t.thr !== undefined ? `${fmt(t.thr*100,0)}%` : "—";
   $("kBrake").textContent = `тормоз ${t.brake !== undefined ? fmt(t.brake*100,0)+"%" : "—"}`;
+
+  // PAPI под авиагоризонтом во время посадки
+  const papiBox = $("papiBox");
+  if(s.landing_active && t.papi_lights){
+    papiBox.classList.add("show");
+    $("papiAng").textContent = t.papi_angle !== null ? `${fmt(t.papi_angle,2)}°` : "—";
+    for(let i = 0; i < 4; i++){
+      $("papi"+i).className = "papi-lamp " + (t.papi_lights[i] || "");
+    }
+    if(t.papi_pos){
+      $("papiPos").textContent = `слева ${Math.abs(t.papi_pos[1]).toFixed(0)} м · +${t.papi_pos[0].toFixed(0)} м от торца`;
+    }
+  } else {
+    papiBox.classList.remove("show");
+  }
 
   $("kDist").textContent = t.dist_thr !== undefined ? `${(t.dist_thr/1000).toFixed(2)} км` : "—";
   $("kLat").textContent = t.e_pos !== undefined ? `ось ${t.e_pos>=0?'+':''}${fmt(t.e_pos,1)} м (LOC ${fmt(t.loc_dot,2)})` : "ось —";
