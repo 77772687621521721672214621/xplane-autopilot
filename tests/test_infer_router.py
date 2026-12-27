@@ -232,6 +232,42 @@ class AutopilotRouterTests(unittest.TestCase):
             self.assertEqual(phase, MissionPhase.TRANSIT)
             router.close()
 
+    def test_circuit_preset_and_auto_land_after_last_waypoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router, client = self._make_router(tmp)
+            router.step_once()
+            c_res = router.build_circuit_route("left")
+            self.assertTrue(c_res["ok"], c_res)
+            self.assertEqual(len(c_res["route"]), 4)
+            res = router.command({"action": "route", "land_after": True})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(router.pilot.auto_land)
+            self.assertFalse(router.pilot.landing)
+            # Пролетаем все 4 точки круга -> автоматически включается заход на посадку (landing=True, цель=GATE)
+            for _ in range(4):
+                n_t, e_t, h_t, _ = router.pilot._transit
+                router.pilot.update_phase(n_t, e_t, h_t, 4.7, 0.0, 45.0, False, agl=300.0)
+            self.assertTrue(router.pilot.landing)
+            self.assertEqual(router.pilot.phase, MissionPhase.TRANSIT)
+            self.assertAlmostEqual(router.pilot._transit[0], -router.pilot.cfg.gate_dist_m)
+            router.close()
+
+    def test_fly_mode_is_not_hijacked_by_ils_and_can_abort_approach(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router, _ = self._make_router(tmp)
+            router.step_once()
+            router.command({"action": "fly", "alt": 500, "ias": 46, "hdg": 269.4})
+            # Пролёт по оси ВПП в режиме fly НЕ должен перехватываться в ILS_APPROACH
+            phase = router.pilot.update_phase(-2000.0, 0.0, 360.0, 269.4 * 3.14159265 / 180.0, 0.0, 45.0, False, agl=126.0)
+            self.assertEqual(phase, MissionPhase.CRUISE)
+            # В воздухе из ILS_APPROACH кнопка fly должна отменять посадку
+            router.pilot.phase = MissionPhase.ILS_APPROACH
+            router.pilot.landing = True
+            router.command({"action": "fly", "alt": 900, "ias": 46, "hdg": 270})
+            self.assertEqual(router.pilot.phase, MissionPhase.CRUISE)
+            self.assertFalse(router.pilot.landing)
+            router.close()
+
     def test_bounded_buffers_prevent_memory_leaks(self):
         with tempfile.TemporaryDirectory() as tmp:
             router, _ = self._make_router(tmp)

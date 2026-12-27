@@ -172,7 +172,9 @@ class AutopilotRouter:
         self.safety_enabled: bool = True
         self.targets: Dict[str, Optional[float]] = {"alt": 1000.0, "ias": 46.0, "hdg": None}
         self.route_latlon: List[List[float]] = []
+        self.land_after_route: bool = True
         self.alert: str = ""
+        self._last_logged_phase: str = ""
 
         # --- ВПП и навигация ---
         self._rwy_manual_ref: str = ""          # пусто = автовыбор из apt.dat
@@ -427,6 +429,34 @@ class AutopilotRouter:
             self.route_latlon.append(row)
             return {"ok": True, "route": list(self.route_latlon)}
 
+    def build_circuit_route(self, side: str = "left") -> Dict[str, Any]:
+        """Строит готовый круг над активной ВПП (4 точки + авт. посадка после маршрута)."""
+        with self._lock:
+            if self.frame is None:
+                return {"ok": False, "error": "нет активной ВПП — дождитесь телеметрии X-Plane"}
+            sgn = -1.0 if str(side).lower() != "right" else 1.0
+            elev = self.runway.elev_m if self.runway is not None else (
+                float(self.pilot.cfg.rwy_elev_m) if self.pilot is not None else 0.0
+            )
+            alt_pat = round(elev + 300.0, 0)      # ~1000 ft AGL — стандартный круг C172
+            ias_pat = 45.0
+            local_pts = [
+                (2600.0, sgn * 2200.0),           # 1. Crosswind
+                (0.0, sgn * 2600.0),              # 2. Downwind (траверз торца)
+                (-5600.0, sgn * 2600.0),          # 3. Base (третий разворот)
+                (-6500.0, 0.0),                   # 4. Вход на прямую перед GATE
+            ]
+            out: List[List[float]] = []
+            for rn, re in local_pts:
+                lat, lon = self.frame.to_latlon(rn, re)
+                out.append([round(lat, 6), round(lon, 6), alt_pat, ias_pat])
+            self.route_latlon = out
+            self.land_after_route = True
+            self.targets["alt"] = alt_pat
+            self.targets["ias"] = ias_pat
+            self._log(f"построен круг ({'левый' if sgn < 0 else 'правый'}): 4 точки, H={alt_pat:.0f}м + автопосадка")
+            return {"ok": True, "route": list(self.route_latlon), "land_after": True}
+
     def set_ap(self, engaged: bool) -> Dict[str, Any]:
         """Тумблер AP MASTER (ON / OFF): включает или снимает override без перезапуска."""
         with self._lock:
@@ -511,9 +541,11 @@ class AutopilotRouter:
                 act = "fly"
             elif act == "route":
                 if not self.route_latlon:
-                    return {"ok": False, "error": "маршрут пуст: кликните на карте или добавьте координаты"}
+                    return {"ok": False, "error": "маршрут пуст: кликните на карте или нажмите «Круг»"}
                 if self.frame is None:
                     return {"ok": False, "error": "нет координат самолёта/ВПП — дождитесь телеметрии X-Plane"}
+                if "land_after" in body:
+                    self.land_after_route = bool(body["land_after"])
                 pts: List[Tuple[float, float, float, float]] = []
                 cur_h = float((self._last_si or {}).get("h", self.targets.get("alt") or 800.0))
                 def_ias = float(self.targets.get("ias") or self.pilot.cfg.cruise_ias_ms)
@@ -523,10 +555,14 @@ class AutopilotRouter:
                     rias = row[3] if len(row) > 3 else def_ias
                     pts.append((rn, re, float(ralt), float(rias)))
                 self.pilot.set_targets(self.targets["alt"], self.targets["ias"], self.targets["hdg"], switch=False)
-                self.pilot.set_route(pts)
+                self.pilot.set_route(pts, land_after=self.land_after_route)
                 if on_ground_now and self.pilot.takeoff is not None:
                     self.pilot.arm_takeoff(keep_route=True)
-                    self._log("самолёт на ВПП — сначала взлёт, затем полёт по точкам")
+                    tail = " → автопосадка" if self.land_after_route else ""
+                    self._log(f"самолёт на ВПП — взлёт → маршрут ({len(pts)} точек){tail}")
+                else:
+                    tail = " → автопосадка" if self.land_after_route else ""
+                    self._log(f"маршрут ({len(pts)} точек){tail}")
 
             self.action_name = act
             self.alert = ""
@@ -597,9 +633,13 @@ class AutopilotRouter:
                     "width_m": round(self.runway.width_m, 0),
                     "auto": not bool(self._rwy_manual_ref),
                 }
-            # Локальные координаты маршрута для 2D-карты
+            # Локальные координаты маршрута для 2D-карты (если летим по маршруту — оставшиеся точки)
             route_local: List[List[float]] = []
-            if self.frame is not None and self.route_latlon:
+            if self.ap_engaged and self.pilot is not None and self.pilot._transit is not None and not self.pilot.landing:
+                route_local.append([round(self.pilot._transit[0], 1), round(self.pilot._transit[1], 1)])
+                for p in self.pilot.route:
+                    route_local.append([round(p[0], 1), round(p[1], 1)])
+            elif self.frame is not None and self.route_latlon:
                 for row in self.route_latlon:
                     rn, re = self.frame.to_local(row[0], row[1])
                     route_local.append([round(rn, 1), round(re, 1)])
@@ -615,6 +655,7 @@ class AutopilotRouter:
                 "phase": self.pilot.phase.value if self.pilot is not None else "STANDBY",
                 "safety": self.safety_enabled,
                 "recording": self._record_fp is not None,
+                "land_after_route": self.land_after_route,
                 "models_ready": self._models_loaded,
                 "missing_models": self.missing_models(),
                 "alert": self.alert,
@@ -731,6 +772,9 @@ class AutopilotRouter:
                 else:
                     cmd_raw, phase = self.pilot.step_command(si, n_pos, e_pos, on_ground)
                     phase_str = phase.value
+                    if phase_str != self._last_logged_phase:
+                        self._last_logged_phase = phase_str
+                        self._log(f"фаза -> {phase_str}")
                     sent = list(self.smoother.update(cmd_raw[0], cmd_raw[1], cmd_raw[2], cmd_raw[3]))
                     self._client.send_controls(
                         sent[0], sent[1], sent[2],

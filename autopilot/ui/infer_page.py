@@ -130,6 +130,10 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
     <button id="actRoute" class="sec" onclick="sendCmd('route')">⤤ По точкам (<span id="wpCount">0</span>)</button>
     <button id="actGA" class="warn" onclick="sendCmd('go_around')">↺ 2-й круг</button>
    </div>
+   <label style="display:flex;align-items:center;gap:7px;margin-top:8px;cursor:pointer;color:var(--fg);font-size:12px">
+    <input id="landAfter" type="checkbox" checked style="width:auto;margin:0">
+    Автопосадка после маршрута (взлёт → точки → посадка)
+   </label>
 
    <label id="lblAlt">Высота, м MSL</label>
    <div class="stepper">
@@ -183,9 +187,10 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
    <div class="nd-wrap">
     <div>
      <canvas id="ndCanvas"></canvas>
-     <div class="row" style="margin-top:7px">
-      <span class="hint" style="margin:0;flex:2">Клик по карте — добавить точку маршрута (waypoint)</span>
-      <button class="sec sm" style="flex:0 0 auto" onclick="popWp()">↩ Убрать точку</button>
+     <div class="row" style="margin-top:7px;flex-wrap:wrap">
+      <span class="hint" style="margin:0;flex:2;min-width:170px">Клик по карте — добавить точку маршрута</span>
+      <button class="sec sm" style="flex:0 0 auto" onclick="makeCircuit('left')" title="Построить левый круг над ВПП с автопосадкой">↻ Круг (Взлёт→Посадка)</button>
+      <button class="sec sm" style="flex:0 0 auto" onclick="popWp()">↩ Убрать</button>
       <button class="sec sm" style="flex:0 0 auto" onclick="clearWp()">✕ Очистить</button>
      </div>
     </div>
@@ -288,7 +293,12 @@ function pushTargets(){ post("api/targets", uiToSiTargets()); }
 function sendCmd(act){
   const body = Object.assign({action: act}, uiToSiTargets());
   if(act === "takeoff") body.hdg = null;
+  if(act === "route") body.land_after = $("landAfter").checked;
   post("api/action", body);
+}
+async function makeCircuit(side){
+  const r = await post("api/circuit", {side});
+  if(r.ok){ $("landAfter").checked = true; }
 }
 function toggleAp(){ post("api/ap", {engaged: !(lastState && lastState.ap_engaged)}); }
 function toggleSafety(){ post("api/safety", {enabled: !(lastState && lastState.safety)}); }

@@ -360,6 +360,8 @@ class MissionPilot:
         self._transit: Optional[Tuple[float, float, float, float]] = None
         #: Оператор нажал «Посадить»: после перехода идём по оси, ловим ILS и садимся.
         self.landing: bool = False
+        #: После пролёта последней точки маршрута автоматически перейти к посадке.
+        self.auto_land: bool = False
         self._extend_count: int = 0
         #: Последние фактически отработанные цели (для телеметрии и UI).
         self.last_targets: Dict[str, float] = {}
@@ -403,6 +405,7 @@ class MissionPilot:
         if not keep_route:
             self._transit = None
             self.route = []
+            self.auto_land = False
         self.landing = False
         self._extend_count = 0
         if self.phase != MissionPhase.TAKEOFF:
@@ -426,32 +429,37 @@ class MissionPilot:
         self.targets = t or None
         if not switch or self.targets is None:
             return
-        if self.phase in (MissionPhase.TAKEOFF, MissionPhase.ILS_APPROACH, MissionPhase.FLARE,
-                          MissionPhase.ROLLOUT, MissionPhase.LANDED, MissionPhase.GO_AROUND):
+        # На земле/разбеге не перебиваем фазу; в воздухе (даже из ILS/GO_AROUND) оператор может уйти в CRUISE.
+        if self.phase in (MissionPhase.TAKEOFF, MissionPhase.ROLLOUT, MissionPhase.LANDED):
             return
         self.route = []
         self._transit = None
         self.landing = False
+        self.auto_land = False
         self._extend_count = 0
         self.phase = MissionPhase.CRUISE
         self.blend_left = self.cfg.blend_steps
 
-    def set_route(self, points: List[Tuple[float, float, float, float]]) -> None:
-        """Маршрут по точкам (n, e, высота MSL, IAS): летим «прямо на точку» по очереди."""
+    def set_route(self, points: List[Tuple[float, float, float, float]], land_after: bool = False) -> None:
+        """Маршрут по точкам (n, e, высота MSL, IAS): летим «прямо на точку» по очереди.
+
+        Если `land_after=True`, после последней точки автоматически запускается заход и посадка.
+        """
         self.route = [(float(p[0]), float(p[1]), float(p[2]), float(p[3])) for p in points]
         self.landing = False
+        self.auto_land = bool(land_after)
         self._extend_count = 0
         if not self.route:
             return
         self._transit = self.route.pop(0)
-        if self.phase not in (MissionPhase.TAKEOFF, MissionPhase.ILS_APPROACH, MissionPhase.FLARE,
-                              MissionPhase.ROLLOUT, MissionPhase.LANDED):
+        if self.phase not in (MissionPhase.TAKEOFF, MissionPhase.ROLLOUT, MissionPhase.LANDED):
             self.phase = MissionPhase.TRANSIT
             self.blend_left = self.cfg.blend_steps
 
     def request_landing(self) -> None:
         """Кнопка «Посадить»: переход на точку входа в створ -> ось/глиссада -> ILS -> посадка."""
         self.landing = True
+        self.auto_land = False
         self.route = []
         self.targets = None
         self._extend_count = 0
@@ -487,6 +495,16 @@ class MissionPilot:
             return
         if self.route:
             self._transit = self.route.pop(0)
+            return
+        if self.auto_land and not self.landing:
+            # Маршрут завершён -> автоматически заходим на посадку через точку входа в створ.
+            self.auto_land = False
+            self.landing = True
+            self.targets = None
+            self._extend_count = 0
+            self._transit = self._gate_target()
+            self.phase = MissionPhase.TRANSIT
+            self.blend_left = c.blend_steps
             return
         if self.landing:
             # Пришли к точке входа. Если самолёт сильно выше профиля оси — уходим дальше
@@ -558,8 +576,9 @@ class MissionPilot:
             elif agl >= c.go_around_alt_m - 25.0 and dist_thr > 1500.0 and abs(loc_dot) < c.capture_loc_dot:
                 self.phase = MissionPhase.ILS_APPROACH
         else:
-            # Перехват лучей ILS из маршрутного полёта: только в зоне обучения ILS-политики
-            if (-50.0 <= dist_thr <= c.capture_dist_m and abs(loc_dot) <= c.capture_loc_dot
+            # Перехват лучей ILS: только если идём на посадку (или в автономной миссии без задатчиков/маршрута).
+            allow_ils = (self.targets is None and not self.route and (self.landing or self._transit is None))
+            if (allow_ils and -50.0 <= dist_thr <= c.capture_dist_m and abs(loc_dot) <= c.capture_loc_dot
                     and abs(e_pos) <= c.capture_lat_m and hdg_err_deg <= c.capture_hdg_deg):
                 self.phase = MissionPhase.ILS_APPROACH
             elif self.phase == MissionPhase.TRANSIT:

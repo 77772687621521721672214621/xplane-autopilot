@@ -103,6 +103,8 @@ class _Handler(BaseHTTPRequestHandler):
             res = self.router.set_route(body.get("route"))
         elif path == "/api/waypoint":
             res = self.router.add_waypoint_local(float(body.get("n", 0.0)), float(body.get("e", 0.0)))
+        elif path == "/api/circuit":
+            res = self.router.build_circuit_route(str(body.get("side") or "left"))
         elif path == "/api/safety":
             res = self.router.set_safety(bool(body.get("enabled", True)))
         elif path == "/api/record":
