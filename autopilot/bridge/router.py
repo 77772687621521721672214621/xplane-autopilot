@@ -170,6 +170,7 @@ class AutopilotRouter:
         self.action_name: str = ""
         self.targets: Dict[str, Optional[float]] = {"alt": 1000.0, "ias": 46.0, "hdg": None}
         self.route_latlon: List[List[float]] = []
+        self._route_total: int = 0
         self.land_after_route: bool = True
         self.alert: str = ""
         self._last_logged_phase: str = ""
@@ -505,6 +506,7 @@ class AutopilotRouter:
                 ralt = row[2] if len(row) > 2 else float(self.targets.get("alt") or 1000.0)
                 rias = row[3] if len(row) > 3 else float(self.targets.get("ias") or 46.0)
                 pts.append((rn, re, float(ralt), float(rias)))
+            self._route_total = len(pts)
             self.pilot.set_route(pts, land_after=self.land_after_route)
 
     def set_targets(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -672,6 +674,7 @@ class AutopilotRouter:
                     rias = row[3] if len(row) > 3 else def_ias
                     pts.append((rn, re, float(ralt), float(rias)))
                 self.pilot.set_targets(self.targets["alt"], self.targets["ias"], self.targets["hdg"], switch=False)
+                self._route_total = len(pts)
                 self.pilot.set_route(pts, land_after=self.land_after_route)
                 if on_ground_now and self.pilot.takeoff is not None:
                     self.pilot.arm_takeoff(keep_route=True)
@@ -762,13 +765,60 @@ class AutopilotRouter:
                 }
             wp_dist_km = None
             wp_eta_min = None
-            if self.pilot is not None and self.pilot._transit is not None and self._last_telemetry is not None:
-                dn = self.pilot._transit[0] - float(self._last_telemetry.get("n_pos", 0.0))
-                de = self.pilot._transit[1] - float(self._last_telemetry.get("e_pos", 0.0))
-                d_m = math.hypot(dn, de)
-                wp_dist_km = round(d_m / 1000.0, 1)
+            active_leg: Optional[Dict[str, Any]] = None
+            vnav_points: List[Dict[str, Any]] = []
+            if self._last_telemetry is not None:
+                cur_n = float(self._last_telemetry.get("n_pos", 0.0))
+                cur_e = float(self._last_telemetry.get("e_pos", 0.0))
+                cur_h = float(self._last_telemetry.get("h", 0.0))
                 spd_ms = max(15.0, float((self._last_si or {}).get("ias", 45.0)))
-                wp_eta_min = round((d_m / spd_ms) / 60.0, 1)
+                rwy_elev_v = (self.pilot.cfg.rwy_elev_m if self.pilot is not None else
+                              (self.runway.elev_m if self.runway is not None else 0.0))
+
+                if self.pilot is not None and self.pilot._transit is not None:
+                    tn, te, th, _ = self.pilot._transit
+                    d_m = math.hypot(tn - cur_n, te - cur_e)
+                    wp_dist_km = round(d_m / 1000.0, 1)
+                    wp_eta_min = round((d_m / spd_ms) / 60.0, 1)
+                    if self.pilot.landing:
+                        lbl = "GATE"
+                    else:
+                        rem = 1 + len(self.pilot.route)
+                        tot = max(self._route_total, rem)
+                        idx = max(1, tot - rem + 1)
+                        lbl = f"WP{idx}/{tot}"
+                    active_leg = {"label": lbl, "dist_km": wp_dist_km, "eta_min": wp_eta_min, "alt_m": round(th, 0)}
+                elif self.pilot is not None and self.pilot.phase in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE):
+                    d_m = max(0.0, -cur_n)
+                    active_leg = {
+                        "label": self.runway.ref if self.runway else "RWY",
+                        "dist_km": round(d_m / 1000.0, 2),
+                        "eta_min": round((d_m / spd_ms) / 60.0, 1),
+                        "alt_m": round(rwy_elev_v, 0),
+                    }
+
+                vnav_points.append({"label": "NOW", "dist_km": 0.0, "alt_m": round(cur_h, 1)})
+                pn, pe, cum_m = cur_n, cur_e, 0.0
+                if self.pilot is not None and self.pilot._transit is not None:
+                    seq = [self.pilot._transit] + list(self.pilot.route)
+                    rem_n = len(seq)
+                    tot_n = max(self._route_total, rem_n)
+                    for i, pt in enumerate(seq):
+                        cum_m += math.hypot(pt[0] - pn, pt[1] - pe)
+                        pn, pe = pt[0], pt[1]
+                        lbl = "GATE" if (self.pilot.landing and i == 0) else f"WP{max(1, tot_n - rem_n + i + 1)}"
+                        vnav_points.append({"label": lbl, "dist_km": round(cum_m / 1000.0, 2), "alt_m": round(pt[2], 1)})
+                    if self.pilot.auto_land and not self.pilot.landing:
+                        g = self.pilot._gate_target()
+                        cum_m += math.hypot(g[0] - pn, g[1] - pe)
+                        pn, pe = g[0], g[1]
+                        vnav_points.append({"label": "GATE", "dist_km": round(cum_m / 1000.0, 2), "alt_m": round(g[2], 1)})
+                    if self.pilot.landing or self.pilot.auto_land:
+                        cum_m += math.hypot(0.0 - pn, 0.0 - pe)
+                        vnav_points.append({"label": "RWY", "dist_km": round(cum_m / 1000.0, 2), "alt_m": round(rwy_elev_v, 1)})
+                elif self.pilot is not None and (self.pilot.landing or self.pilot.phase in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE)):
+                    d_rwy = max(0.0, -cur_n)
+                    vnav_points.append({"label": "RWY", "dist_km": round(d_rwy / 1000.0, 2), "alt_m": round(rwy_elev_v, 1)})
             # Локальные координаты маршрута для 2D-карты (если летим по маршруту — оставшиеся точки)
             route_local: List[List[float]] = []
             if self.ap_engaged and self.pilot is not None and self.pilot._transit is not None and not self.pilot.landing:
@@ -807,6 +857,8 @@ class AutopilotRouter:
                 "dest_runway": dest_info,
                 "wp_dist_km": wp_dist_km,
                 "wp_eta_min": wp_eta_min,
+                "active_leg": active_leg,
+                "vnav": vnav_points,
                 "nearby_runways": list(self._nearby_runways),
                 "route": list(self.route_latlon),
                 "route_local": route_local,

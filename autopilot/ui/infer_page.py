@@ -62,8 +62,9 @@ padding:4px 7px;font-size:11px;cursor:pointer;font-family:ui-monospace,monospace
 .nd-wrap{display:grid;grid-template-columns:1fr 220px;gap:12px;align-items:stretch}
 @media(max-width:740px){.nd-wrap{grid-template-columns:1fr}}
 canvas{display:block;width:100%;background:#060a0f;border:1px solid var(--bd);border-radius:8px}
-#ndCanvas{height:340px;cursor:grab}
+#ndCanvas{height:310px;cursor:grab}
 #ndCanvas.dragging{cursor:grabbing}
+#vnavCanvas{height:112px;margin-top:8px}
 #ilsCanvas{height:180px}
 .kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
 @media(max-width:600px){.kpis{grid-template-columns:repeat(2,1fr)}}
@@ -94,6 +95,7 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
  <span id="connPill" class="pill bad">X-Plane: нет связи</span>
  <button id="btnApMaster" class="bad" onclick="toggleAp()">AP MASTER: OFF</button>
  <span id="phasePill" class="pill">STANDBY</span>
+ <span id="legPill" class="pill ac" style="display:none">—</span>
  <span id="elapsed" style="color:var(--mu);font-family:ui-monospace,monospace;font-size:12px"></span>
  <span style="flex:1"></span>
  <button id="btnUnits" class="sec sm" onclick="toggleUnits()">Ед: м / м/с</button>
@@ -207,6 +209,7 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
    <div class="nd-wrap">
     <div>
      <canvas id="ndCanvas"></canvas>
+     <canvas id="vnavCanvas"></canvas>
      <div class="row" style="margin-top:7px;flex-wrap:wrap;justify-content:flex-end">
       <button class="sec sm" style="flex:0 0 auto" onclick="makeCircuit('left')">↻ Круг</button>
       <button class="sec sm" style="flex:0 0 auto" onclick="popWp()">↩ Убрать</button>
@@ -530,9 +533,14 @@ function drawND(s){
     ctx.stroke();
     s.route_local.forEach((pt, i) => {
       const [wx, wy] = toXY(pt[0], pt[1]);
-      ctx.fillStyle = "#f59e0b";
-      ctx.beginPath(); ctx.arc(wx, wy, 4*dpr, 0, Math.PI*2); ctx.fill();
-      ctx.fillText("WP"+(i+1), wx + 6*dpr, wy - 4*dpr);
+      const isAct = (i === 0 && s.ap_engaged);
+      ctx.fillStyle = isAct ? "#22c55e" : "#f59e0b";
+      ctx.beginPath(); ctx.arc(wx, wy, (isAct ? 5.5 : 4)*dpr, 0, Math.PI*2); ctx.fill();
+      if(isAct){
+        ctx.strokeStyle = "rgba(34,197,94,.6)"; ctx.lineWidth = 1.5*dpr;
+        ctx.beginPath(); ctx.arc(wx, wy, 9*dpr, 0, Math.PI*2); ctx.stroke();
+      }
+      ctx.fillText(isAct && s.active_leg ? "→ " + s.active_leg.label : "WP"+(i+1), wx + 7*dpr, wy - 4*dpr);
     });
   }
 
@@ -582,9 +590,22 @@ function drawILS(s){
   ctx.beginPath(); ctx.moveTo(cx-22*dpr, cy); ctx.lineTo(cx-7*dpr, cy); ctx.lineTo(cx, cy+5*dpr);
   ctx.lineTo(cx+7*dpr, cy); ctx.lineTo(cx+22*dpr, cy); ctx.stroke();
 
-  // Шкалы LOC (снизу) и GS (справа)
+  // Графический крест CDI / ILS (планки отклонения LOC и GS на заходе)
   const loc = Math.max(-2, Math.min(2, t.loc_dot || 0));
   const gs = Math.max(-2, Math.min(2, t.gs_dot || 0));
+  const showCross = s.landing_active || (t.dist_thr !== undefined && t.dist_thr > -500 && t.dist_thr < 12000);
+  if(showCross){
+    const cdiX = cx - (loc / 2) * (W * 0.36);
+    const cdiY = cy + (gs / 2) * (H * 0.36);
+    ctx.save();
+    ctx.strokeStyle = (Math.abs(loc) < 0.8 && Math.abs(gs) < 0.8) ? "rgba(34,197,94,.9)" : "rgba(232,121,249,.88)";
+    ctx.lineWidth = 2*dpr;
+    ctx.beginPath(); ctx.moveTo(cdiX, cy - H*0.36); ctx.lineTo(cdiX, cy + H*0.36); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx - W*0.36, cdiY); ctx.lineTo(cx + W*0.36, cdiY); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Шкалы LOC (снизу) и GS (справа)
   ctx.strokeStyle = "rgba(226,232,240,.35)"; ctx.lineWidth = 1*dpr;
   ctx.beginPath(); ctx.moveTo(cx-50*dpr, H-14*dpr); ctx.lineTo(cx+50*dpr, H-14*dpr); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(W-14*dpr, cy-50*dpr); ctx.lineTo(W-14*dpr, cy+50*dpr); ctx.stroke();
@@ -600,6 +621,81 @@ function drawILS(s){
   ctx.beginPath(); ctx.arc(W-14*dpr, gy, 4.5*dpr, 0, Math.PI*2); ctx.fill();
 }
 
+function drawVNAV(s){
+  const cv = $("vnavCanvas");
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = cv.clientWidth || 500, h = cv.clientHeight || 112;
+  if(cv.width !== Math.round(w*dpr) || cv.height !== Math.round(h*dpr)){
+    cv.width = Math.round(w*dpr); cv.height = Math.round(h*dpr);
+  }
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const pts = s.vnav || [];
+  ctx.font = `${10*dpr}px ui-monospace,monospace`;
+  if(pts.length < 2){
+    ctx.fillStyle = "#526680";
+    ctx.fillText("VNAV — вертикальный профиль активен на маршруте и заходе", 12*dpr, H/2);
+    return;
+  }
+  const padL = 48*dpr, padR = 22*dpr, padT = 14*dpr, padB = 20*dpr;
+  const maxD = Math.max(2.0, pts[pts.length - 1].dist_km);
+  const elevBase = (s.runway && s.runway.elev_m) ? s.runway.elev_m : 0;
+  let minH = elevBase;
+  let maxH = elevBase + 400;
+  pts.forEach(p => { if(p.alt_m < minH) minH = p.alt_m; if(p.alt_m > maxH) maxH = p.alt_m; });
+  maxH = Math.ceil((maxH + 120) / 100) * 100;
+  minH = Math.max(0, Math.floor((minH - 50) / 50) * 50);
+
+  const toX = d => padL + (d / maxD) * (W - padL - padR);
+  const toY = alt => H - padB - ((alt - minH) / Math.max(50, maxH - minH)) * (H - padT - padB);
+
+  // Сетка высот
+  ctx.strokeStyle = "#16212f"; ctx.lineWidth = 1*dpr; ctx.fillStyle = "#64748b";
+  for(const frac of [0, 0.5, 1]){
+    const alt = minH + frac * (maxH - minH);
+    const y = toY(alt);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    const txt = aviationUnits ? `${Math.round(alt*M2FT)}ft` : `${Math.round(alt)}м`;
+    ctx.fillText(txt, 4*dpr, y + 3*dpr);
+  }
+  // Уровень порога ВПП
+  const yRwy = toY(elevBase);
+  ctx.fillStyle = "rgba(43,29,18,.55)";
+  ctx.fillRect(padL, yRwy, W - padL - padR, H - padB - yRwy);
+
+  // Линия целевого профиля маршрута
+  ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.8*dpr;
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const x = toX(p.dist_km), y = toY(p.alt_m);
+    if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // Вектор текущей траектории (по текущему vz / ias)
+  const t = s.telemetry || {};
+  if(t.vz !== undefined && t.ias !== undefined && t.ias > 15){
+    const slope = t.vz / t.ias; // м/м
+    const projD = Math.min(maxD, Math.max(3.0, maxD * 0.28));
+    const projH = Math.max(minH, Math.min(maxH, pts[0].alt_m + slope * projD * 1000));
+    ctx.save(); ctx.setLineDash([4*dpr, 4*dpr]); ctx.strokeStyle = "#22c55e"; ctx.lineWidth = 1.5*dpr;
+    ctx.beginPath(); ctx.moveTo(toX(0), toY(pts[0].alt_m)); ctx.lineTo(toX(projD), toY(projH)); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Точки и подписи
+  pts.forEach((p, i) => {
+    const x = toX(p.dist_km), y = toY(p.alt_m);
+    ctx.fillStyle = i === 0 ? "#22c55e" : (p.label === "GATE" ? "#38bdf8" : (p.label === "RWY" ? "#e2e8f0" : "#f59e0b"));
+    ctx.beginPath(); ctx.arc(x, y, (i === 0 ? 4.2 : 3.2)*dpr, 0, Math.PI*2); ctx.fill();
+    if(i > 0){
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(p.label, Math.min(W - padR - 24*dpr, x - 8*dpr), H - 5*dpr);
+    }
+  });
+}
+
 function render(s){
   lastState = s;
   // Статусы в шапке
@@ -609,6 +705,12 @@ function render(s){
   $("btnApMaster").className = s.ap_engaged ? "ok" : "bad";
   $("phasePill").textContent = s.phase || "STANDBY";
   $("phasePill").className = "pill " + (s.ap_engaged ? "ac" : "warn");
+  if(s.active_leg){
+    $("legPill").style.display = "inline-block";
+    $("legPill").textContent = `→ ${s.active_leg.label} · ${s.active_leg.dist_km} км · ${s.active_leg.eta_min} мин`;
+  } else {
+    $("legPill").style.display = "none";
+  }
   $("elapsed").textContent = s.ap_engaged ? `${s.elapsed}s` : "";
 
   $("btnRec").textContent = s.recording ? "● REC ON" : "● REC";
@@ -691,11 +793,10 @@ function render(s){
     papiBox.classList.remove("show");
   }
 
-  const wpTxt = s.wp_dist_km !== null && s.wp_dist_km !== undefined
-    ? ` · WP ${s.wp_dist_km} км (${s.wp_eta_min} мин)` : "";
+  const fmtOff = m => Math.abs(m) >= 1000 ? `${m>=0?'+':''}${(m/1000).toFixed(1)} км` : `${m>=0?'+':''}${fmt(m,1)} м`;
   $("kDist").textContent = t.dist_thr !== undefined ? `${(t.dist_thr/1000).toFixed(2)} км` : "—";
-  $("kLat").textContent = t.e_pos !== undefined ? `ось ${t.e_pos>=0?'+':''}${fmt(t.e_pos,1)} м (LOC ${fmt(t.loc_dot,2)})` : "ось —";
-  $("kGs").textContent = (t.gs_err !== undefined ? `глиссада ${t.gs_err>=0?'+':''}${fmt(t.gs_err,1)} м` : "глиссада —") + wpTxt;
+  $("kLat").textContent = t.e_pos !== undefined ? `ось ${fmtOff(t.e_pos)} (LOC ${fmt(t.loc_dot,2)})` : "ось —";
+  $("kGs").textContent = t.gs_err !== undefined ? `глиссада ${fmtOff(t.gs_err)}` : "глиссада —";
 
   setBar("bAil", "vAil", t.ail, false);
   setBar("bElev", "vElev", t.elev, false);
@@ -709,6 +810,7 @@ function render(s){
     $("log").textContent = logLines.join("\\n");
   }
   drawND(s);
+  drawVNAV(s);
   drawILS(s);
 }
 
