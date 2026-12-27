@@ -218,6 +218,9 @@ class AutopilotRouter:
             return f"не хватает моделей: {', '.join(missing)}"
         configure_fp32_eager()
         self._dev = torch.device(self._device_req or ("cuda:0" if torch.cuda.is_available() else "cpu"))
+        if self._dev.type == "cpu":
+            # Для маленькой MLP (256x256) на 25 Гц многопоточный OpenMP только жжёт CPU на spin-wait (~175% -> ~3%).
+            torch.set_num_threads(1)
         goal_net = ActorCriticNet.from_checkpoint(str(self.root / MODEL_ROLES["goal"]), self._dev)
         ils_net = ActorCriticNet.from_checkpoint(str(self.root / MODEL_ROLES["ils"]), self._dev)
         takeoff_net = ActorCriticNet.from_checkpoint(str(self.root / MODEL_ROLES["takeoff"]), self._dev)
