@@ -169,10 +169,10 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
     <div class="rwy-title" id="rwyTitle">—</div>
     <div class="rwy-sub" id="rwySub">—</div>
    </div>
-   <div class="chips" id="nearbyChips"></div>
-   <label>Выбор полосы (ICAO / город / номер)</label>
-   <input id="rwySearch" placeholder="USSS, USCC, 26R, Koltsovo..." oninput="searchRunway(this.value)">
-   <div id="searchRes" class="search-res"></div>
+   <input id="rwySearch" placeholder="Фильтр (USSS, USCC, 26R...)" oninput="filterSelect('rwySelect', this.value, true)">
+   <select id="rwySelect" style="margin-top:6px" onchange="if(this.value) selectRunway(this.value)">
+    <option value="AUTO">Авто (ближайшая ВПП)</option>
+   </select>
   </div>
 
   <div class="card">
@@ -181,9 +181,10 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
     <div class="rwy-title" id="destTitle">—</div>
     <div class="rwy-sub" id="destSub">—</div>
    </div>
-   <label style="margin-top:2px">Куда летим (любой аэропорт / полоса мира)</label>
-   <input id="destSearch" placeholder="USSS, Koltsovo, UUEE, KJFK..." oninput="searchDest(this.value)">
-   <div id="destRes" class="search-res"></div>
+   <input id="destSearch" placeholder="Поиск города / ICAO (USSS, UUEE, KJFK...)" oninput="filterSelect('destSelect', this.value, false)">
+   <select id="destSelect" style="margin-top:6px">
+    <option value="">— Выберите полосу назначения —</option>
+   </select>
    <div class="grid2" style="margin-top:8px">
     <button class="sec" onclick="planFlight(false)">Построить</button>
     <button class="ok" onclick="planFlight(true)">Взлёт → Посадка</button>
@@ -265,13 +266,12 @@ let ndRangeKm = 8;
 let ndCenterPlane = true;
 let panN = 0, panE = 0;
 let dragState = null;
-let selectedDestRef = "";
 let lastState = null;
-let searchTimer = null;
-let destTimer = null;
+let filterTimers = {};
 let ndTransform = null;
 let lastNearbyKey = "";
 let lastLogKey = "";
+let destLoadedOnce = false;
 
 function fmt(v, d=1){ return (v===undefined||v===null||!Number.isFinite(Number(v))) ? "—" : Number(v).toFixed(d); }
 function showErr(msg){
@@ -336,7 +336,7 @@ async function makeCircuit(side){
 }
 function toggleAp(){ post("api/ap", {engaged: !(lastState && lastState.ap_engaged)}); }
 function toggleRecord(){ post("api/record", {enabled: !(lastState && lastState.recording)}); }
-function selectRunway(ref){ $("searchRes").innerHTML=""; $("rwySearch").value=""; post("api/runway", {rwy: ref}); }
+function selectRunway(ref){ post("api/runway", {rwy: ref}); }
 function applyConn(){
   post("api/connection", {transport: $("transport").value, host: $("host").value, port: Number($("port").value)});
   $("connBar").classList.remove("show");
@@ -355,39 +355,33 @@ function popWp(){
 }
 function clearWp(){ post("api/route", {route: []}); }
 
-function searchRunway(q){
-  clearTimeout(searchTimer);
-  const box = $("searchRes");
-  if(!q || q.trim().length < 2){ box.innerHTML = ""; return; }
-  searchTimer = setTimeout(async () => {
-    const r = await fetch("api/runways?q=" + encodeURIComponent(q.trim()));
+function fillRwyOptions(selId, list, includeAuto, keepVal){
+  const sel = $(selId);
+  const cur = keepVal !== undefined ? keepVal : sel.value;
+  let html = includeAuto ? `<option value="AUTO">Авто (ближайшая ВПП)</option>` : `<option value="">— Выберите полосу —</option>`;
+  html += list.map(x => {
+    const d = x.dist_km !== null && x.dist_km !== undefined ? ` (${x.dist_km} км)` : "";
+    return `<option value="${x.ref}">${x.ref} · ${x.airport}${d} · ${x.length_m}м</option>`;
+  }).join("");
+  sel.innerHTML = html;
+  if(cur && [...sel.options].some(o => o.value === cur)) sel.value = cur;
+}
+
+function filterSelect(selId, q, includeAuto){
+  clearTimeout(filterTimers[selId]);
+  filterTimers[selId] = setTimeout(async () => {
+    const r = await fetch("api/runways?q=" + encodeURIComponent((q || "").trim()));
     const list = await r.json();
-    box.innerHTML = list.map(x =>
-      `<div class="search-item" onclick="selectRunway('${x.ref}')"><span><b>${x.ref}</b> ${x.airport}</span><span style="color:var(--mu)">${x.dist_km!==null?x.dist_km+' км · ':''}${x.length_m}м</span></div>`
-    ).join("");
+    fillRwyOptions(selId, list, includeAuto);
+    if(!includeAuto && list.length && (q || "").trim().length >= 2){
+      $(selId).value = list[0].ref;
+    }
   }, 180);
 }
 
-function searchDest(q){
-  clearTimeout(destTimer);
-  const box = $("destRes");
-  if(!q || q.trim().length < 2){ box.innerHTML = ""; return; }
-  destTimer = setTimeout(async () => {
-    const r = await fetch("api/runways?q=" + encodeURIComponent(q.trim()));
-    const list = await r.json();
-    box.innerHTML = list.map(x =>
-      `<div class="search-item" onclick="pickDest('${x.ref}','${x.airport.replace(/'/g,"")}')"><span><b>${x.ref}</b> ${x.airport}</span><span style="color:var(--mu)">${x.dist_km!==null?x.dist_km+' км · ':''}${x.length_m}м</span></div>`
-    ).join("");
-  }, 180);
-}
-function pickDest(ref, airport){
-  selectedDestRef = ref;
-  $("destSearch").value = ref + " — " + airport;
-  $("destRes").innerHTML = "";
-}
 async function planFlight(startNow){
-  const ref = selectedDestRef || $("destSearch").value.trim().split(" ")[0];
-  if(!ref){ showErr("Выберите полосу назначения"); return; }
+  const ref = $("destSelect").value;
+  if(!ref){ showErr("Выберите полосу назначения из списка"); return; }
   const si = uiToSiTargets();
   const r = await post("api/flight", {dest: ref, alt: si.alt, ias: si.ias, start: startNow});
   if(r.ok){
@@ -647,12 +641,14 @@ function render(s){
   }
   const near = s.nearby_runways || [];
   const curRef = s.runway ? s.runway.ref : "";
-  const nearKey = curRef + "|" + near.slice(0, 6).map(r => r.ref + r.dist_km).join(",");
-  if(nearKey !== lastNearbyKey){
+  const nearKey = curRef + "|" + near.map(r => r.ref).join(",");
+  if(nearKey !== lastNearbyKey && !$("rwySearch").value.trim()){
     lastNearbyKey = nearKey;
-    $("nearbyChips").innerHTML = near.slice(0, 6).map(r =>
-      `<span class="chip ${r.ref===curRef?'sel':''}" onclick="selectRunway('${r.ref}')">${r.ref} <span style="color:var(--mu)">${r.dist_km}км</span></span>`
-    ).join("");
+    fillRwyOptions("rwySelect", near, true, (s.runway && !s.runway.auto) ? curRef : "AUTO");
+  }
+  if(!destLoadedOnce && s.connected && !$("destSearch").value.trim()){
+    destLoadedOnce = true;
+    filterSelect("destSelect", "", false);
   }
 
   // Приборы

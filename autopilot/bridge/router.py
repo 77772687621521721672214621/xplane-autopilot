@@ -389,11 +389,22 @@ class AutopilotRouter:
             self._apply_runway_obj(found, decl_deg, "ручной выбор")
             return {"ok": True, "rwy": found.ref}
 
-    def search_runways(self, query: str, limit: int = 15) -> List[Dict[str, Any]]:
+    def search_runways(self, query: str, limit: int = 25) -> List[Dict[str, Any]]:
         pool = self._get_runways_pool()
         lat = (self._last_si or {}).get("lat")
         lon = (self._last_si or {}).get("lon")
-        found = search_runways(query, rwys=pool, limit=limit)
+        q = str(query or "").strip()
+        if not q and lat is not None and lon is not None:
+            near = runways_near(pool, lat, lon, radius_km=250.0)[:limit]
+            return [
+                {
+                    "ref": r.ref, "icao": r.icao, "designator": r.designator,
+                    "airport": r.airport, "elev_m": round(r.elev_m, 0),
+                    "length_m": round(r.length_m, 0), "dist_km": round(d / 1000.0, 1),
+                }
+                for d, r in near
+            ]
+        found = search_runways(q, rwys=pool, limit=limit)
         out: List[Dict[str, Any]] = []
         for r in found:
             d_km = round(distance_m(lat, lon, r.lat, r.lon) / 1000.0, 1) if (lat is not None and lon is not None) else None
