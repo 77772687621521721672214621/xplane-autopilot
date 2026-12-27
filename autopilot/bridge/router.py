@@ -177,6 +177,8 @@ class AutopilotRouter:
         # --- ВПП и навигация ---
         self._rwy_manual_ref: str = ""          # пусто = автовыбор из apt.dat
         self.runway: Optional[RunwayEnd] = None
+        self.dest_runway: Optional[RunwayEnd] = None
+        self._switch_to_dest_after_takeoff: bool = False
         self.frame: Optional[RunwayFrame] = None
         self._rwy_resolved: bool = False
         self._anchor_ne: Optional[Tuple[float, float]] = None
@@ -193,6 +195,9 @@ class AutopilotRouter:
         self._last_telemetry: Optional[Dict[str, Any]] = None
         self._last_si: Optional[Dict[str, Any]] = None
         self._step_count: int = 0
+        self._state_rev: int = 0
+        self._cached_snap_rev: int = -1
+        self._cached_snap_json: str = "{}"
 
         # --- Опциональная запись полёта (выключена по умолчанию) ---
         self._record_fp: Optional[Any] = None
@@ -205,6 +210,7 @@ class AutopilotRouter:
     def _log(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
         self._logs.append(f"[{ts}] {msg}")
+        self._state_rev += 1
 
     def missing_models(self) -> List[str]:
         return [rel for rel in MODEL_ROLES.values() if not (self.root / rel).exists()]
@@ -397,6 +403,98 @@ class AutopilotRouter:
                 "length_m": round(r.length_m, 0), "dist_km": d_km,
             })
         return out
+
+    def plan_flight(
+        self,
+        dest_ref: str,
+        alt_m: Optional[float] = None,
+        ias_ms: Optional[float] = None,
+        dep_ref: Optional[str] = None,
+        start_now: bool = False,
+    ) -> Dict[str, Any]:
+        """Строит перелёт A -> B к любой полосе мира из apt.dat (взлёт -> эшелон -> снижение -> посадка)."""
+        with self._lock:
+            pool = self._get_runways_pool()
+            dest = find_runway(dest_ref, rwys=pool)
+            if dest is None:
+                return {"ok": False, "error": f"полоса назначения {dest_ref!r} не найдена"}
+            if dep_ref:
+                dep_res = self.set_runway(dep_ref)
+                if not dep_res.get("ok"):
+                    return dep_res
+
+            si = self._last_si or {}
+            if "lat" in si and "lon" in si:
+                lat0, lon0 = float(si["lat"]), float(si["lon"])
+            elif self.runway is not None:
+                lat0, lon0 = self.runway.lat, self.runway.lon
+            else:
+                return {"ok": False, "error": "нет координат старта (нет телеметрии и полосы вылета)"}
+
+            cruise_alt = float(alt_m) if alt_m is not None else float(self.targets.get("alt") or max(1000.0, dest.elev_m + 700.0))
+            cruise_alt = max(cruise_alt, dest.elev_m + 350.0)
+            cruise_ias = float(ias_ms) if ias_ms is not None else float(self.targets.get("ias") or 46.0)
+
+            # Точка подхода: 7 км перед торцом полосы назначения по её оси
+            app_lat, app_lon = gate_latlon(dest, 7000.0)
+            total_m = distance_m(lat0, lon0, app_lat, app_lon)
+            route: List[List[float]] = []
+
+            # Промежуточные точки каждые ~35 км для точности курса на дальних перелётах
+            if total_m > 35000.0:
+                n_seg = max(2, int(total_m // 35000.0) + 1)
+                for i in range(1, n_seg):
+                    frac = i / n_seg
+                    lat_i = lat0 + (app_lat - lat0) * frac
+                    lon_i = lon0 + (app_lon - lon0) * frac
+                    rem_m = total_m * (1.0 - frac)
+                    # Плавное снижение за последние 25 км до точки подхода
+                    h_i = cruise_alt if rem_m > 25000.0 else max(dest.elev_m + 350.0, dest.elev_m + 300.0 + (cruise_alt - dest.elev_m - 300.0) * (rem_m / 25000.0))
+                    route.append([round(lat_i, 6), round(lon_i, 6), round(h_i, 0), round(cruise_ias, 1)])
+            elif total_m > 12000.0:
+                mid_lat = 0.5 * (lat0 + app_lat)
+                mid_lon = 0.5 * (lon0 + app_lon)
+                route.append([round(mid_lat, 6), round(mid_lon, 6), round(cruise_alt, 0), round(cruise_ias, 1)])
+
+            # Финальная точка перед входом в створ (GATE 5.5 км)
+            route.append([round(app_lat, 6), round(app_lon, 6), round(dest.elev_m + 300.0, 0), 45.0])
+
+            self.dest_runway = dest
+            self.route_latlon = route
+            self.land_after_route = True
+            self.targets["alt"] = round(cruise_alt, 0)
+            self.targets["ias"] = round(cruise_ias, 1)
+            self._state_rev += 1
+
+            on_ground_now = bool((self._last_telemetry or {}).get("on_ground", False))
+            self._switch_to_dest_after_takeoff = bool(on_ground_now and self.runway is not None and self.runway.ref != dest.ref)
+            if not on_ground_now:
+                self._rwy_manual_ref = dest.ref
+                decl_deg = float(si.get("decl", 0.0)) / DEG
+                self._apply_runway_obj(dest, decl_deg, "назначение")
+            self._log(f"перелёт -> {dest.ref} ({dest.airport}), {total_m / 1000.0:.1f} км, H={cruise_alt:.0f}м")
+
+            if start_now:
+                return self.command({"action": "route", "land_after": True})
+            return {"ok": True, "dest": dest.ref, "dist_km": round(total_m / 1000.0, 1), "route": list(route)}
+
+    def _activate_dest_runway_and_route(self, si: Dict[str, Any]) -> None:
+        """После завершения взлёта переключает активную ВПП на полосу назначения и перестраивает маршрут."""
+        if not self._switch_to_dest_after_takeoff or self.dest_runway is None or self.pilot is None:
+            return
+        self._switch_to_dest_after_takeoff = False
+        dest = self.dest_runway
+        self._rwy_manual_ref = dest.ref
+        decl_deg = float(si.get("decl", 0.0)) / DEG
+        self._apply_runway_obj(dest, decl_deg, "переход на ВПП назначения")
+        if self.frame is not None and self.route_latlon:
+            pts: List[Tuple[float, float, float, float]] = []
+            for row in self.route_latlon:
+                rn, re = self.frame.to_local(row[0], row[1])
+                ralt = row[2] if len(row) > 2 else float(self.targets.get("alt") or 1000.0)
+                rias = row[3] if len(row) > 3 else float(self.targets.get("ias") or 46.0)
+                pts.append((rn, re, float(ralt), float(rias)))
+            self.pilot.set_route(pts, land_after=self.land_after_route)
 
     def set_targets(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """Мгновенно обновляет задатчики ALT / IAS / HDG на лету (без сброса фазы)."""
@@ -631,6 +729,19 @@ class AutopilotRouter:
                     "width_m": round(self.runway.width_m, 0),
                     "auto": not bool(self._rwy_manual_ref),
                 }
+            dest_info = None
+            if self.dest_runway is not None:
+                lat_p = (self._last_si or {}).get("lat")
+                lon_p = (self._last_si or {}).get("lon")
+                d_km = (round(distance_m(lat_p, lon_p, self.dest_runway.lat, self.dest_runway.lon) / 1000.0, 1)
+                        if (lat_p is not None and lon_p is not None) else None)
+                dest_info = {
+                    "ref": self.dest_runway.ref,
+                    "airport": self.dest_runway.airport,
+                    "elev_m": round(self.dest_runway.elev_m, 0),
+                    "length_m": round(self.dest_runway.length_m, 0),
+                    "dist_km": d_km,
+                }
             # Локальные координаты маршрута для 2D-карты (если летим по маршруту — оставшиеся точки)
             route_local: List[List[float]] = []
             if self.ap_engaged and self.pilot is not None and self.pilot._transit is not None and not self.pilot.landing:
@@ -666,6 +777,7 @@ class AutopilotRouter:
                 "targets": dict(self.targets),
                 "active_targets": dict(self.pilot.last_targets) if self.pilot is not None else {},
                 "runway": rwy_info,
+                "dest_runway": dest_info,
                 "nearby_runways": list(self._nearby_runways),
                 "route": list(self.route_latlon),
                 "route_local": route_local,
@@ -674,6 +786,14 @@ class AutopilotRouter:
                 "telemetry": dict(self._last_telemetry) if self._last_telemetry is not None else None,
                 "log": list(self._logs)[-40:],
             }
+
+    def snapshot_json(self) -> str:
+        """Кэшированная JSON-строка снимка: не пересобирает JSON, если состояние не менялось."""
+        with self._lock:
+            if self._cached_snap_rev != self._state_rev:
+                self._cached_snap_json = json.dumps(self.snapshot(), ensure_ascii=False, allow_nan=False)
+                self._cached_snap_rev = self._state_rev
+            return self._cached_snap_json
 
     # ------------------------------------------------------------------ основной цикл 25 Гц
     def step_once(self) -> None:
@@ -773,7 +893,10 @@ class AutopilotRouter:
             cmd_raw = list(sent)
 
             if self.ap_engaged and self.pilot is not None:
+                prev_phase = self.pilot.phase
                 cmd_raw, phase = self.pilot.step_command(si, n_pos, e_pos, on_ground)
+                if prev_phase == MissionPhase.TAKEOFF and phase != MissionPhase.TAKEOFF and self._switch_to_dest_after_takeoff:
+                    self._activate_dest_runway_and_route(si)
                 phase_str = phase.value
                 if phase_str != self._last_logged_phase:
                     self._last_logged_phase = phase_str
@@ -851,6 +974,7 @@ class AutopilotRouter:
                 except Exception:
                     pass
             self._step_count += 1
+            self._state_rev += 1
 
     def _loop(self) -> None:
         while not self._stop_ev.is_set():

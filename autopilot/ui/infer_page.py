@@ -62,7 +62,8 @@ padding:4px 7px;font-size:11px;cursor:pointer;font-family:ui-monospace,monospace
 .nd-wrap{display:grid;grid-template-columns:1fr 220px;gap:12px;align-items:stretch}
 @media(max-width:740px){.nd-wrap{grid-template-columns:1fr}}
 canvas{display:block;width:100%;background:#060a0f;border:1px solid var(--bd);border-radius:8px}
-#ndCanvas{height:340px;cursor:crosshair}
+#ndCanvas{height:340px;cursor:grab}
+#ndCanvas.dragging{cursor:grabbing}
 #ilsCanvas{height:180px}
 .kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
 @media(max-width:600px){.kpis{grid-template-columns:repeat(2,1fr)}}
@@ -166,12 +167,27 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
    <h3>Полоса (apt.dat) <button class="sec sm" onclick="selectRunway('AUTO')">Авто</button></h3>
    <div class="rwy-box">
     <div class="rwy-title" id="rwyTitle">—</div>
-    <div class="rwy-sub" id="rwySub">Нет данных</div>
+    <div class="rwy-sub" id="rwySub">—</div>
    </div>
    <div class="chips" id="nearbyChips"></div>
-   <label>Поиск полосы (ICAO / название / номер)</label>
+   <label>Выбор полосы (ICAO / город / номер)</label>
    <input id="rwySearch" placeholder="USSS, USCC, 26R, Koltsovo..." oninput="searchRunway(this.value)">
    <div id="searchRes" class="search-res"></div>
+  </div>
+
+  <div class="card">
+   <h3>Перелёт A → B</h3>
+   <div class="rwy-box" id="destBox" style="display:none">
+    <div class="rwy-title" id="destTitle">—</div>
+    <div class="rwy-sub" id="destSub">—</div>
+   </div>
+   <label style="margin-top:2px">Куда летим (любой аэропорт / полоса мира)</label>
+   <input id="destSearch" placeholder="USSS, Koltsovo, UUEE, KJFK..." oninput="searchDest(this.value)">
+   <div id="destRes" class="search-res"></div>
+   <div class="grid2" style="margin-top:8px">
+    <button class="sec" onclick="planFlight(false)">Построить</button>
+    <button class="ok" onclick="planFlight(true)">Взлёт → Посадка</button>
+   </div>
   </div>
  </div>
 
@@ -180,10 +196,10 @@ background:#070b10;border:1px solid var(--bd);border-radius:8px;padding:8px 10px
   <div class="card">
    <h3>Навигация и заход
     <span class="row" style="flex:0 0 auto;gap:5px">
-     <button class="sec sm" onclick="setZoom(3)">3 км</button>
-     <button class="sec sm" onclick="setZoom(8)">8 км</button>
-     <button class="sec sm" onclick="setZoom(15)">15 км</button>
-     <button class="sec sm" onclick="setZoom(30)">30 км</button>
+     <button class="sec sm" onclick="setZoom(5)">5 км</button>
+     <button class="sec sm" onclick="setZoom(20)">20 км</button>
+     <button class="sec sm" onclick="setZoom(80)">80 км</button>
+     <button class="sec sm" onclick="setZoom(220)">220 км</button>
      <button id="btnCenter" class="sec sm" onclick="toggleCenter()">Центр: Самолёт</button>
     </span>
    </h3>
@@ -247,9 +263,15 @@ const M2FT = 3.28084, MS2KT = 1.94384, MS2FPM = 196.8504;
 let aviationUnits = false;      // false = м & м/с, true = ft & kt
 let ndRangeKm = 8;
 let ndCenterPlane = true;
+let panN = 0, panE = 0;
+let dragState = null;
+let selectedDestRef = "";
 let lastState = null;
 let searchTimer = null;
+let destTimer = null;
 let ndTransform = null;
+let lastNearbyKey = "";
+let lastLogKey = "";
 
 function fmt(v, d=1){ return (v===undefined||v===null||!Number.isFinite(Number(v))) ? "—" : Number(v).toFixed(d); }
 function showErr(msg){
@@ -322,7 +344,8 @@ function applyConn(){
 function setZoom(km){ ndRangeKm = km; if(lastState) drawND(lastState); }
 function toggleCenter(){
   ndCenterPlane = !ndCenterPlane;
-  $("btnCenter").textContent = ndCenterPlane ? "Центр: Самолёт" : "Центр: ВПП";
+  if(ndCenterPlane){ panN = 0; panE = 0; }
+  $("btnCenter").textContent = ndCenterPlane ? "Центр: Самолёт" : "Центр: Свободный";
   if(lastState) drawND(lastState);
 }
 function popWp(){
@@ -341,35 +364,88 @@ function searchRunway(q){
     const list = await r.json();
     box.innerHTML = list.map(x =>
       `<div class="search-item" onclick="selectRunway('${x.ref}')"><span><b>${x.ref}</b> ${x.airport}</span><span style="color:var(--mu)">${x.dist_km!==null?x.dist_km+' км · ':''}${x.length_m}м</span></div>`
-    ).join("") || `<div class="hint">Ничего не найдено</div>`;
+    ).join("");
   }, 180);
 }
 
-// Горячая клавиша Esc = мгновенно выключить AP MASTER
+function searchDest(q){
+  clearTimeout(destTimer);
+  const box = $("destRes");
+  if(!q || q.trim().length < 2){ box.innerHTML = ""; return; }
+  destTimer = setTimeout(async () => {
+    const r = await fetch("api/runways?q=" + encodeURIComponent(q.trim()));
+    const list = await r.json();
+    box.innerHTML = list.map(x =>
+      `<div class="search-item" onclick="pickDest('${x.ref}','${x.airport.replace(/'/g,"")}')"><span><b>${x.ref}</b> ${x.airport}</span><span style="color:var(--mu)">${x.dist_km!==null?x.dist_km+' км · ':''}${x.length_m}м</span></div>`
+    ).join("");
+  }, 180);
+}
+function pickDest(ref, airport){
+  selectedDestRef = ref;
+  $("destSearch").value = ref + " — " + airport;
+  $("destRes").innerHTML = "";
+}
+async function planFlight(startNow){
+  const ref = selectedDestRef || $("destSearch").value.trim().split(" ")[0];
+  if(!ref){ showErr("Выберите полосу назначения"); return; }
+  const si = uiToSiTargets();
+  const r = await post("api/flight", {dest: ref, alt: si.alt, ias: si.ias, start: startNow});
+  if(r.ok){
+    $("landAfter").checked = true;
+    if(r.dist_km > ndRangeKm){ ndRangeKm = Math.min(300, Math.max(15, Math.ceil(r.dist_km * 1.3))); }
+  }
+}
+
+// Горячая клавиша Esc = выключить AP
 window.addEventListener("keydown", e => {
   if(e.key === "Escape" && lastState && lastState.ap_engaged){
     post("api/ap", {engaged: false});
   }
 });
 
-// Масштабирование карты колёсиком мыши
+// Масштабирование карты колёсиком мыши (1..300 км)
 $("ndCanvas").addEventListener("wheel", e => {
   e.preventDefault();
-  const factor = e.deltaY < 0 ? 0.85 : 1.18;
-  ndRangeKm = Math.max(1.0, Math.min(50.0, +(ndRangeKm * factor).toFixed(2)));
+  const factor = e.deltaY < 0 ? 0.84 : 1.19;
+  ndRangeKm = Math.max(1.0, Math.min(300.0, +(ndRangeKm * factor).toFixed(2)));
   if(lastState) drawND(lastState);
 }, {passive: false});
 
-// Клик по 2D-карте -> добавить waypoint
-$("ndCanvas").addEventListener("click", e => {
-  if(!ndTransform) return;
-  const rect = $("ndCanvas").getBoundingClientRect();
-  const px = (e.clientX - rect.left) * ($("ndCanvas").width / rect.width);
-  const py = (e.clientY - rect.top) * ($("ndCanvas").height / rect.height);
-  const {cx, cy, scale, centerN, centerE} = ndTransform;
-  const e_m = centerE + (px - cx) / scale;
-  const n_m = centerN - (py - cy) / scale;
-  post("api/waypoint", {n: n_m, e: e_m});
+// Перетаскивание карты (pan) и клик для добавления точки маршрута
+$("ndCanvas").addEventListener("mousedown", e => {
+  if(e.button !== 0 || !ndTransform) return;
+  dragState = {x0: e.clientX, y0: e.clientY, startN: ndTransform.centerN, startE: ndTransform.centerE, moved: false};
+  $("ndCanvas").classList.add("dragging");
+});
+window.addEventListener("mousemove", e => {
+  if(!dragState || !ndTransform) return;
+  const dx = e.clientX - dragState.x0, dy = e.clientY - dragState.y0;
+  if(!dragState.moved && Math.hypot(dx, dy) > 5){
+    dragState.moved = true;
+    ndCenterPlane = false;
+    $("btnCenter").textContent = "Центр: Свободный";
+  }
+  if(dragState.moved){
+    const rect = $("ndCanvas").getBoundingClientRect();
+    const dprX = $("ndCanvas").width / rect.width;
+    const dprY = $("ndCanvas").height / rect.height;
+    panE = dragState.startE - (dx * dprX) / ndTransform.scale;
+    panN = dragState.startN + (dy * dprY) / ndTransform.scale;
+    if(lastState) drawND(lastState);
+  }
+});
+window.addEventListener("mouseup", e => {
+  if(!dragState) return;
+  const wasMoved = dragState.moved;
+  dragState = null;
+  $("ndCanvas").classList.remove("dragging");
+  if(!wasMoved && ndTransform && e.target === $("ndCanvas")){
+    const rect = $("ndCanvas").getBoundingClientRect();
+    const px = (e.clientX - rect.left) * ($("ndCanvas").width / rect.width);
+    const py = (e.clientY - rect.top) * ($("ndCanvas").height / rect.height);
+    const {cx, cy, scale, centerN, centerE} = ndTransform;
+    post("api/waypoint", {n: centerN - (py - cy) / scale, e: centerE + (px - cx) / scale});
+  }
 });
 
 function setBar(bId, vId, val, isThr){
@@ -394,8 +470,8 @@ function drawND(s){
   const scale = (Math.min(W, H) * 0.44) / rangeM;
   const t = s.telemetry || {};
   const planeN = t.n_pos || 0, planeE = t.e_pos || 0;
-  const centerN = (ndCenterPlane && s.connected) ? planeN : -2000;
-  const centerE = (ndCenterPlane && s.connected) ? planeE : 0;
+  const centerN = (ndCenterPlane && s.connected) ? planeN : panN;
+  const centerE = (ndCenterPlane && s.connected) ? planeE : panE;
   ndTransform = {cx, cy, scale, centerN, centerE};
   const toXY = (n, e) => [cx + (e - centerE) * scale, cy - (n - centerN) * scale];
 
@@ -556,18 +632,28 @@ function render(s){
 
   // Полоса ВПП
   if(s.runway){
-    $("rwyTitle").textContent = `${s.runway.ref} · ${s.runway.airport}` + (s.runway.auto ? " (авто)" : " (выбрана)");
+    $("rwyTitle").textContent = `${s.runway.ref} · ${s.runway.airport}` + (s.runway.auto ? " (авто)" : "");
     $("rwySub").textContent = `Курс ${s.runway.hdg_mag}°M · Порог ${s.runway.elev_m}м · Длина ${s.runway.length_m}м`;
   } else {
-    $("rwyTitle").textContent = "Автоопределение ВПП";
-    $("rwySub").textContent = s.connected ? "Привязка к самолёту (apt.dat не найден)" : "Ожидание телеметрии X-Plane";
+    $("rwyTitle").textContent = "—";
+    $("rwySub").textContent = "—";
   }
-  const chips = $("nearbyChips");
+  if(s.dest_runway){
+    $("destBox").style.display = "block";
+    $("destTitle").textContent = `→ ${s.dest_runway.ref} · ${s.dest_runway.airport}`;
+    $("destSub").textContent = (s.dest_runway.dist_km !== null ? `${s.dest_runway.dist_km} км · ` : "") + `Порог ${s.dest_runway.elev_m}м · ${s.dest_runway.length_m}м`;
+  } else {
+    $("destBox").style.display = "none";
+  }
   const near = s.nearby_runways || [];
   const curRef = s.runway ? s.runway.ref : "";
-  chips.innerHTML = near.slice(0, 6).map(r =>
-    `<span class="chip ${r.ref===curRef?'sel':''}" onclick="selectRunway('${r.ref}')" title="${r.airport} (${r.length_m}м)">${r.ref} <span style="color:var(--mu)">${r.dist_km}км</span></span>`
-  ).join("");
+  const nearKey = curRef + "|" + near.slice(0, 6).map(r => r.ref + r.dist_km).join(",");
+  if(nearKey !== lastNearbyKey){
+    lastNearbyKey = nearKey;
+    $("nearbyChips").innerHTML = near.slice(0, 6).map(r =>
+      `<span class="chip ${r.ref===curRef?'sel':''}" onclick="selectRunway('${r.ref}')">${r.ref} <span style="color:var(--mu)">${r.dist_km}км</span></span>`
+    ).join("");
+  }
 
   // Приборы
   const t = s.telemetry || {};
@@ -617,7 +703,12 @@ function render(s){
   setBar("bRud", "vRud", t.rud, false);
   setBar("bThr", "vThr", t.thr, true);
 
-  $("log").textContent = (s.log || []).join("\\n");
+  const logLines = s.log || [];
+  const logKey = logLines.length + ":" + (logLines[logLines.length - 1] || "");
+  if(logKey !== lastLogKey){
+    lastLogKey = logKey;
+    $("log").textContent = logLines.join("\\n");
+  }
   drawND(s);
   drawILS(s);
 }

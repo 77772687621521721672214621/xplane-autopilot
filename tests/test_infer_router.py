@@ -207,6 +207,47 @@ class AutopilotRouterTests(unittest.TestCase):
             self.assertIn("LOC=", router.pilot.last_go_around_reason)
             router.close()
 
+    def test_long_haul_flight_plan_a_to_b_switches_runway_after_takeoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router, client = self._make_router(tmp)
+            from autopilot.rl.policy import ActorCriticNet
+            router.pilot = MissionPilot(None, None, MissionConfig(), takeoff_policy=ActorCriticNet(24, 4, (16,)))
+            client.raw["agl_m"] = 0.2
+            client.raw["ias_kt"] = 0.0
+            client.raw["psi_deg"] = 283.6
+            client.raw["mag_psi_deg"] = 269.4
+            router.step_once()
+            self.assertEqual(router.runway.ref, "USCC/27")
+            # Планируем перелёт Челябинск USCC/27 -> Екатеринбург USSS/26R (~165 км)
+            res = router.plan_flight("USSS/26R", alt_m=1500.0, ias_ms=46.0, start_now=True)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(router.dest_runway.ref, "USSS/26R")
+            self.assertGreaterEqual(len(router.route_latlon), 4)
+            # Пока на земле — активная ВПП всё ещё USCC/27 для взлёта
+            self.assertEqual(router.runway.ref, "USCC/27")
+            self.assertTrue(router._switch_to_dest_after_takeoff)
+            # Имитируем взлёт и переход на 130 м AGL -> ВПП автоматически переключается на USSS/26R
+            router.step_once()
+            self.assertEqual(router.pilot.phase, MissionPhase.TAKEOFF)
+            client.raw["agl_m"] = 135.0
+            client.raw["h"] = 365.0
+            client.raw["vz"] = 3.0
+            client.raw["ias_kt"] = 65.0
+            router.step_once()
+            self.assertEqual(router.runway.ref, "USSS/26R")
+            self.assertEqual(router.pilot.phase, MissionPhase.TRANSIT)
+            self.assertTrue(router.pilot.auto_land)
+            router.close()
+
+    def test_roll_auto_trim_levels_static_bank(self):
+        from autopilot.bridge.trim import PrecisionTrim, PrecisionTrimConfig
+        trim = PrecisionTrim(PrecisionTrimConfig(ki_hdg=0.0, ki_rud=0.0, ki_alt=0.0, ki_roll=0.10, max_roll=0.10, dt=0.1))
+        # Постоянный крен влево (-0.05 рад) при нулевой ошибке курса -> положительный элерон (вправо)
+        for _ in range(30):
+            _, d_ail, _ = trim.update(0.0, 0.0, phi=-0.05)
+        self.assertGreater(d_ail, 0.01)
+        self.assertLessEqual(d_ail, 0.10 + 1e-9)
+
     def test_waypoint_click_and_route_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             router, _ = self._make_router(tmp)

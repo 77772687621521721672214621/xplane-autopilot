@@ -60,10 +60,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             while not self.router._stop_ev.is_set():
-                data = json.dumps(self.router.snapshot(), ensure_ascii=False, allow_nan=False)
+                data = self.router.snapshot_json()
                 self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
                 self.wfile.flush()
-                time.sleep(0.125)
+                time.sleep(0.25)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
@@ -105,6 +105,14 @@ class _Handler(BaseHTTPRequestHandler):
             res = self.router.add_waypoint_local(float(body.get("n", 0.0)), float(body.get("e", 0.0)))
         elif path == "/api/circuit":
             res = self.router.build_circuit_route(str(body.get("side") or "left"))
+        elif path == "/api/flight":
+            res = self.router.plan_flight(
+                dest_ref=str(body.get("dest") or ""),
+                alt_m=body.get("alt"),
+                ias_ms=body.get("ias"),
+                dep_ref=str(body.get("dep") or "") or None,
+                start_now=bool(body.get("start", False)),
+            )
         elif path == "/api/record":
             res = self.router.set_recording(bool(body.get("enabled", False)))
         elif path == "/api/connection":

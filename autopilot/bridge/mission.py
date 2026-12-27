@@ -125,12 +125,15 @@ class MissionConfig:
     trim_rud_ki: float = 0.15
     trim_rud_max: float = 0.30
     trim_alt_ki: float = 0.0015
+    trim_roll_ki: float = 0.08
+    trim_roll_max: float = 0.10
     trim_max: float = 0.12
     trim_dt: float = 0.04
     #: Зона интегрирования трима: ошибки больше зоны отрабатывает политика,
     #: иначе интеграл насыщается на переходных процессах (см. `bridge/trim.py`).
     trim_band_hdg_deg: float = 5.0
     trim_band_alt_m: float = 0.0
+    trim_band_roll_deg: float = 10.0
     #: Контур удержания оси (маршрут и заход ILS): наводимся на точку оси ВПП впереди
     #: и компенсируем снос по ИЗМЕРЕННОМУ путевому углу. Политика ветра не видит и
     #: летит с нулевым углом упреждения: замер `simulate_mission_trajectory` (4800 м,
@@ -340,12 +343,15 @@ class MissionPilot:
         self.trim = PrecisionTrim(PrecisionTrimConfig(ki_hdg=self.cfg.trim_hdg_ki,
                                                       ki_rud=self.cfg.trim_rud_ki,
                                                       ki_alt=self.cfg.trim_alt_ki,
+                                                      ki_roll=self.cfg.trim_roll_ki,
                                                       max_hdg=self.cfg.trim_max,
                                                       max_rud=self.cfg.trim_rud_max,
                                                       max_alt=self.cfg.trim_max,
+                                                      max_roll=self.cfg.trim_roll_max,
                                                       dt=self.cfg.trim_dt,
                                                       band_hdg=math.radians(abs(self.cfg.trim_band_hdg_deg)),
-                                                      band_alt=abs(self.cfg.trim_band_alt_m)))
+                                                      band_alt=abs(self.cfg.trim_band_alt_m),
+                                                      band_roll=math.radians(abs(self.cfg.trim_band_roll_deg))))
         self.phase = MissionPhase.CRUISE
         self.blend_left = 0
         self.prev_cmd = [0.0, 0.0, 0.0, 0.0]
@@ -772,8 +778,8 @@ class MissionPilot:
                 d_rud = max(-c.track_rud_max, min(c.track_rud_max, d_rud))
                 raw_act[2] = max(-1.0, min(1.0, raw_act[2] + d_rud))
             if c.precision_trim:
-                # Убираем постоянное смещение политики (|ΔH| 6..10 м, |Δкурс| 2..4°).
-                raw_act = self.trim.apply(raw_act, hdg_err, h_t - float(si["h"]))
+                # Убираем постоянное смещение политики (курс, высота и статический крен от винта).
+                raw_act = self.trim.apply(raw_act, hdg_err, h_t - float(si["h"]), phi=float(si["phi"]))
         elif phase in (MissionPhase.ROLLOUT, MissionPhase.LANDED) and on_ground:
             # Пробег: газ в idle, ось держим рулём, элероны в ноль. ILS-сеть обучена только
             # заходу/выравниванию: на земле она давала руль +0.59 и крутила самолёт по кругу
