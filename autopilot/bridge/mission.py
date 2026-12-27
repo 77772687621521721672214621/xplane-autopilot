@@ -349,6 +349,8 @@ class MissionPilot:
         self._prev_n: Optional[float] = None
         self._prev_e: Optional[float] = None
         self._gtrack: Optional[float] = None
+        #: Кэшируем коэффициент трима скорости один раз (вместо создания GoalEnvConfig на 25 Гц).
+        self._spd_trim_kp: float = float(GoalEnvConfig().spd_trim_kp)
         # --- Операторский контур («Пилот» на пульте `autopilot infer`) ---
         #: Задатчики «Лететь»: высота MSL, скорость м/с, курс °магнитный.
         self.targets: Optional[Dict[str, float]] = None
@@ -359,6 +361,8 @@ class MissionPilot:
         #: Оператор нажал «Посадить»: после перехода идём по оси, ловим ILS и садимся.
         self.landing: bool = False
         self._extend_count: int = 0
+        #: Последние фактически отработанные цели (для телеметрии и UI).
+        self.last_targets: Dict[str, float] = {}
 
     # ------------------------------------------------------------------ пульт «Пилот»
     def set_runway(self, hdg_mag_deg: float, elev_m: float) -> None:
@@ -368,6 +372,30 @@ class MissionPilot:
         if self.takeoff is not None:
             self.takeoff.cfg.rwy_heading_deg = float(hdg_mag_deg)
             self.takeoff.cfg.rwy_elev_m = float(elev_m)
+        self._reset_track()
+        self.ils_int = 0.0
+        if self.landing and self.phase == MissionPhase.TRANSIT:
+            self._transit = self._gate_target()
+
+    def go_around(self) -> None:
+        """Ручная команда «Уход на второй круг»: набор по оси, затем возврат на точку входа."""
+        self.landing = True
+        self.route = []
+        self.targets = None
+        self._transit = None
+        self._extend_count = 0
+        self.go_around_count += 1
+        self.phase = MissionPhase.GO_AROUND
+        self.blend_left = self.cfg.blend_steps
+        self.trim.reset()
+
+    def hold_current(self, si: Dict[str, Any]) -> Dict[str, float]:
+        """Зафиксировать текущие высоту, скорость и курс в режиме CRUISE."""
+        hdg = (float(si["psi"]) / DEG) % 360.0
+        alt = round(float(si["h"]), 1)
+        ias = round(max(32.0, float(si["ias"])), 1)
+        self.set_targets(alt, ias, round(hdg, 1), switch=True)
+        return {"alt": alt, "ias": ias, "hdg": round(hdg, 1)}
 
     def arm_takeoff(self) -> None:
         """Кнопка «Взлёт»: снова разрешаем политике взлёта включиться на ВПП."""
@@ -550,34 +578,25 @@ class MissionPilot:
             self.blend_left = c.blend_steps
         return self.phase
 
+    @torch.inference_mode()
     def _goal_action(self, si: Dict[str, Any], h_t: float, v_t: float, psi_t: float) -> List[float]:
         if self.goal_policy is None:
             return list(self.prev_cmd)
+        vals = torch.tensor(
+            [si["h"], si["ias"], si["vz"], si["phi"], si["theta"], si["p"], si["q"], si["r"],
+             si["beta"], si["psi"], h_t, v_t, psi_t, 1.0, 1.0, 1.0],
+            dtype=torch.float32, device=self.dev,
+        )
         obs = build_goal_observation(
-            torch.tensor(si["h"], dtype=torch.float32, device=self.dev),
-            torch.tensor(si["ias"], dtype=torch.float32, device=self.dev),
-            torch.tensor(si["vz"], dtype=torch.float32, device=self.dev),
-            torch.tensor(si["phi"], dtype=torch.float32, device=self.dev),
-            torch.tensor(si["theta"], dtype=torch.float32, device=self.dev),
-            torch.tensor(si["p"], dtype=torch.float32, device=self.dev),
-            torch.tensor(si["q"], dtype=torch.float32, device=self.dev),
-            torch.tensor(si["r"], dtype=torch.float32, device=self.dev),
-            torch.tensor(si["beta"], dtype=torch.float32, device=self.dev),
-            torch.tensor(si["psi"], dtype=torch.float32, device=self.dev),
-            torch.tensor(h_t, dtype=torch.float32, device=self.dev),
-            torch.tensor(v_t, dtype=torch.float32, device=self.dev),
-            torch.tensor(psi_t, dtype=torch.float32, device=self.dev),
-            torch.tensor(1.0, dtype=torch.float32, device=self.dev),
-            torch.tensor(1.0, dtype=torch.float32, device=self.dev),
-            torch.tensor(1.0, dtype=torch.float32, device=self.dev),
+            vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7],
+            vals[8], vals[9], vals[10], vals[11], vals[12], vals[13], vals[14], vals[15],
             torch.tensor(si["ctrl"], dtype=torch.float32, device=self.dev),
         )
         act = self.goal_policy.get_deterministic_action(obs).cpu().tolist()
         # Та же резидуальная поправка по скорости, что среда применяет в `GoalEnv.step`:
         # политика обучена с ней, поэтому без неё в X-Plane она недожмёт газ.
-        kp = float(GoalEnvConfig().spd_trim_kp)
-        if kp:
-            act[3] = max(-1.0, min(1.0, act[3] - kp * (float(si["ias"]) - float(v_t))))
+        if self._spd_trim_kp:
+            act[3] = max(-1.0, min(1.0, act[3] - self._spd_trim_kp * (float(si["ias"]) - float(v_t))))
         return act
 
     def _reset_track(self) -> None:
@@ -660,6 +679,7 @@ class MissionPilot:
         out[1] = max(-1.0, min(1.0, out[1] + max(-limit, min(limit, -c.assist_ail_gain * float(si["phi"])))))
         return out
 
+    @torch.inference_mode()
     def step_command(
         self,
         si: Dict[str, Any],
@@ -705,6 +725,8 @@ class MissionPilot:
                 # с такой ошибкой не справлялась и миссия уходила на второй круг.
                 h_t = self._terrain_floor(si, c.rwy_elev_m + max(60.0, min(c.cruise_alt_m, (TDZ_N_M - n_pos) * GS_TAN)))
                 v_t = c.cruise_ias_ms
+            self.last_targets = {"alt": round(float(h_t), 1), "ias": round(float(v_t), 1),
+                                 "hdg": round((float(psi_t) / DEG) % 360.0, 1)}
             raw_act = self._goal_action(si, h_t, v_t, psi_t)
             hdg_err = ((psi_t - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
             if (c.track_rud_kp > 0.0 or c.track_rud_kd > 0.0) and phase in (MissionPhase.CRUISE, MissionPhase.TRANSIT):

@@ -9,5 +9,6 @@ __pycache__/
 .pytest_cache/
 artifacts/*.jsonl
 artifacts/*.log
+artifacts/flights/
 artifacts/infer_control.json
 artifacts/runways_index.json.gz

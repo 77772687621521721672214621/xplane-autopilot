@@ -36,6 +36,8 @@ M_PER_DEG_LAT = 111_320.0
 FT_TO_M = 0.3048
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_NAME = "runways_index.json.gz"
+#: Кэш в памяти процесса: чтобы не распаковывать 3 МБ gzip/JSON (70k+ полос) на каждый запрос.
+_MEM_CACHE: dict[Tuple[object, ...], List["RunwayEnd"]] = {}
 
 
 @dataclass(frozen=True)
@@ -218,18 +220,23 @@ def _unrow(row: Sequence[object]) -> RunwayEnd:
 
 def load_runways(cache_dir: Optional[Path] = None, xplane: Optional[Path] = None,
                  use_cache: bool = True) -> List[RunwayEnd]:
-    """Все концы ВПП из `apt.dat` (с кэшем в `artifacts/runways_index.json.gz`)."""
+    """Все концы ВПП из `apt.dat` (с кэшем в RAM и в `artifacts/runways_index.json.gz`)."""
     files = apt_dat_files(xplane)
     if not files:
         return []
     stamp = [[str(p), round(p.stat().st_mtime, 3), int(p.stat().st_size)] for p in files]
+    mem_key = tuple((row[0], row[1], row[2]) for row in stamp)
+    if use_cache and mem_key in _MEM_CACHE:
+        return _MEM_CACHE[mem_key]
     cp = cache_path(cache_dir)
     if use_cache and cp.is_file():
         try:
             with gzip.open(cp, "rt", encoding="utf-8") as fh:
                 data = json.load(fh)
             if data.get("files") == stamp:
-                return [_unrow(r) for r in data.get("runways", [])]
+                rwys = [_unrow(r) for r in data.get("runways", [])]
+                _MEM_CACHE[mem_key] = rwys
+                return rwys
         except (OSError, ValueError):
             pass
     rwys: List[RunwayEnd] = []
@@ -243,19 +250,49 @@ def load_runways(cache_dir: Optional[Path] = None, xplane: Optional[Path] = None
         tmp.replace(cp)
     except OSError:
         pass
+    if use_cache:
+        _MEM_CACHE[mem_key] = rwys
     return rwys
 
 
 def runways_near(rwys: Iterable[RunwayEnd], lat: float, lon: float,
                  radius_km: float = 60.0) -> List[Tuple[float, RunwayEnd]]:
-    """Концы ВПП в радиусе, отсортированные по расстоянию до порога."""
+    """Концы ВПП в радиусе, отсортированные по расстоянию до порога (с быстрым bbox-фильтром)."""
+    lat_f, lon_f = float(lat), float(lon)
+    rad_m = float(radius_km) * 1000.0
+    d_lat = rad_m / M_PER_DEG_LAT
+    d_lon = d_lat / max(0.05, math.cos(math.radians(lat_f)))
     out: List[Tuple[float, RunwayEnd]] = []
     for r in rwys:
-        d = distance_m(lat, lon, r.lat, r.lon)
-        if d <= radius_km * 1000.0:
+        if abs(r.lat - lat_f) > d_lat or abs(r.lon - lon_f) > d_lon:
+            continue
+        d = distance_m(lat_f, lon_f, r.lat, r.lon)
+        if d <= rad_m:
             out.append((d, r))
     out.sort(key=lambda x: x[0])
     return out
+
+
+def search_runways(query: str, rwys: Optional[Sequence[RunwayEnd]] = None,
+                   limit: int = 20, cache_dir: Optional[Path] = None) -> List[RunwayEnd]:
+    """Поиск ВПП по ICAO, названию аэропорта или обозначению полосы (напр. 'USSS', '26R', 'Balandino')."""
+    q = str(query or "").strip().upper()
+    if not q:
+        return []
+    pool = load_runways(cache_dir) if rwys is None else rwys
+    parts = [p for p in q.replace("/", " ").split() if p]
+    exact: List[RunwayEnd] = []
+    partial: List[RunwayEnd] = []
+    for r in pool:
+        ref = f"{r.icao}/{r.designator}".upper()
+        hay = f"{r.icao} {r.designator} {r.airport}".upper()
+        if ref == q or r.icao.upper() == q:
+            exact.append(r)
+        elif all(p in hay for p in parts):
+            partial.append(r)
+        if len(exact) >= limit:
+            break
+    return (exact + partial)[:limit]
 
 
 def nearest_runway(lat: float, lon: float, rwys: Optional[Sequence[RunwayEnd]] = None,

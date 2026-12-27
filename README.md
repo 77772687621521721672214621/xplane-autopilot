@@ -1,18 +1,42 @@
 # X-Plane Autopilot (Cessna 172S Skyhawk SP)
 
-Исследовательский проект автономного виртуального пилота для **Cessna 172S Skyhawk SP (G1000)** на базе обучения с подкреплением (**PPO**, PyTorch) с собственной векторизованной 6-DoF физикой на GPU и мостом к **X-Plane 11**.
+Автономный ИИ-пилот для **Cessna 172S Skyhawk SP** в **X-Plane 11**, обученный методом **PPO** (PyTorch) в собственной векторизованной 6-DoF физике на GPU.
 
 > [!IMPORTANT]
-> Проект предназначен **исключительно для компьютерной симуляции**. Он не является сертифицированным автопилотом и не предназначен для управления реальными воздушными судами или оборудованием.
+> Проект предназначен **исключительно для авиасимулятора**. Не является сертифицированным автопилотом и не предназначен для реальной авиации.
 
 ---
 
-## Возможности
+## Архитектура инференса
 
-- **GPU-ускоренная 6-DoF физика (`autopilot/sim/`)** — батчевая динамика полёта (`BatchedFlightDynamics`) и fused CUDA-ядро RK4 (`cuda_dynamics.cu`), позволяющие симулировать тысячи сред параллельно в VRAM (оптимизировано под `float32`, включая NVIDIA Tesla P100 `sm_60`).
-- **Обучение с подкреплением (`autopilot/rl/`)** — PPO (tanh-squashed Gaussian) с curriculum learning (этапы от удержания горизонтального полёта до разворотов, захода на посадку по ILS, взлёта и Sim-to-Real адаптации), поведенческим клонированием (`bc`) по логам X-Plane и автоматическим восстановлением при деградации метрик.
-- **Мост к X-Plane 11 (`autopilot/bridge/`)** — UDP-взаимодействие через `RREF` или плагин `XPlaneConnect` с поддержкой безопасного режима наблюдения (`--shadow`), диспетчером миссий (`Goal → ILS → Rollout`) и записью телеметрии в JSONL.
-- **Веб-пульт и TUI (`autopilot/ui/`)** — локальный веб-интерфейс на стандартной библиотеке Python (`http.server.ThreadingHTTPServer`, без внешних зависимостей) и консольный TUI для мониторинга обучения, управления полётом, запуска тестов и скачивания чекпоинтов.
+Пилот состоит из **трёх специализированных нейросетей** в `models/` и единого in-process роутера ([`autopilot/bridge/router.py`](autopilot/bridge/router.py)), который держит постоянный 25 Гц цикл обмена с X-Plane и плавно переключает фазы полёта:
+
+| Модель | Файл | Назначение |
+|---|---|---|
+| Взлёт | `models/takeoff.pt` | Разбег по оси ВПП, отрыв, набор до 120 м AGL |
+| Маршрут | `models/cruise.pt` | Удержание высоты / скорости / курса (ALT / IAS / HDG) и полёт по точкам |
+| Посадка | `models/ils_landing.pt` | Захват LOC/GS, снижение по глиссаде, выравнивание (flare), касание |
+
+```text
+TAKEOFF ──▶ CRUISE / TRANSIT (точки маршрута или точка входа в створ)
+               │
+               ▼
+         ILS_APPROACH ──▶ FLARE ──▶ ROLLOUT ──▶ LANDED
+               │
+               └── (отклонение / кнопка «2-й круг») ──▶ GO_AROUND ──▶ TRANSIT
+```
+
+### Возможности пульта «Пилот» (`python -m autopilot infer`)
+
+- **Один процесс, без перезапусков и утечек памяти**: модели и справочник ВПП (`apt.dat`) загружаются один раз при старте; все буферы в памяти имеют фиксированный размер, запись JSONL-логов включается отдельной кнопкой.
+- **Режим Standby + тумблер `AP MASTER`**: пульт сразу подключается к X-Plane и показывает живую телеметрию без захвата управления. Включение/выключение `override` (или клавиша **`Esc`**) происходит мгновенно и без рывка.
+- **Живой веб-кокпит (SSE 8 Гц, без внешних зависимостей)**:
+  - кнопки режимов: **Взлёт**, **Лететь**, **Посадить**, **Держать** (Sync), **По точкам**, **2-й круг**;
+  - задатчики **ALT / IAS / HDG** применяются на лету, переключение единиц **`м / м/с` ↔ `ft / kt`**;
+  - **2D-навигация (Canvas)**: самолёт, полоса, ось захода, точка входа в створ (`GATE`), след полёта и добавление точек маршрута кликом по карте;
+  - **авиагоризонт + стрелки LOC/GS** и индикаторы рулей/газа;
+  - **автоопределение и поиск ВПП** из `apt.dat` X-Plane (список ближайших полос + поиск по ICAO/названию + смена на лету).
+- **Аварийный конверт (`SAFE`)**: при угрозе сваливания, критическом крене/тангаже или малой высоте над землёй (AGL) автоматически снимает `override` и переводит роутер в `Standby`.
 
 ---
 
@@ -20,98 +44,73 @@
 
 ### 1. Установка
 
-Требуется Python 3.10+ и PyTorch под вашу конфигурацию GPU/CPU (см. [requirements.txt](requirements.txt)).
+Требуется Python 3.10+ и PyTorch (CPU достаточно для инференса; GPU нужен для обучения).
 
 ```bash
-# Клонирование и создание окружения
 python -m venv .venv
 source .venv/bin/activate
-
-# Установка PyTorch (пример для Tesla P100 / CUDA 12.6)
-./scripts/install_p100.sh
-
-# Или вручную для своей системы:
-# pip install torch --index-url https://download.pytorch.org/whl/cu126
-# pip install -r requirements.txt
+pip install torch
+pip install -r requirements.txt
 ```
 
-### 2. Проверка окружения и тесты
+Для сервера с NVIDIA Tesla P100 (`sm_60`): `./scripts/install_p100.sh`.
+
+### 2. Проверка окружения
 
 ```bash
-python -m autopilot check   # Проверка PyTorch, CUDA и архитектуры GPU
-python -m autopilot test    # Прогон модульных тестов (tests/)
-python -m autopilot sim     # Быстрый дымовой тест физики и среды
+python -m autopilot check   # PyTorch / CUDA
+python -m autopilot test    # модульные тесты
 ```
 
-### 3. Запуск пульта инференса (полёт в X-Plane) и обучения
+### 3. Полёт в X-Plane 11
+
+1. Запустите **X-Plane 11** с **Cessna 172SP** и включённым плагином **XPlaneConnect** (UDP `49009`, основной канал) либо встроенным UDP `RREF` (`49000`).
+2. Запустите пульт:
 
 ```bash
-# Пульт «Пилот» в X-Plane (локально на ПК, http://127.0.0.1:1489):
-# кнопки Взлёт / Лететь / Посадить / Стоп, полоса берётся из X-Plane сама
 python -m autopilot infer
-
-# Взлёт с ВПП одной командой (полоса — по координатам из apt.dat; можно --rwy USSS/26R)
-python -m autopilot mission --goal-checkpoint models/cruise.pt \
-  --ils-checkpoint models/ils_landing.pt --takeoff-checkpoint models/takeoff.pt \
-  --xplane --control --transport xpc --xpc-port 49009 \
-  --action takeoff --alt 800 --ias 46
-
-# Веб-пульт обучения (на сервере с GPU, http://127.0.0.1:8080)
-python -m autopilot web --host 0.0.0.0 --port 8080
-
-# Консольный TUI
-python -m autopilot tui
+# Открыть в браузере: http://127.0.0.1:1489
+# Для доступа с телефона/планшета в локальной сети:
+python -m autopilot infer --host 0.0.0.0 --port 1489
 ```
 
-Готовые финальные модели — ровно три, в `models/`: `takeoff.pt` (взлёт), `cruise.pt` (маршрут
-по задатчикам ALT/IAS/HDG), `ils_landing.pt` (заход, выравнивание, касание). Пульт `infer`
-подставляет их по умолчанию и не запускает полёт, если нужной модели не хватает.
-Полосу пилот находит сам: `apt.dat` X-Plane + координаты самолёта (`autopilot/bridge/runways.py`).
-Подробная инструкция по запуску — [docs/RUN_INFERENCE_RU.md](docs/RUN_INFERENCE_RU.md).
+Если X-Plane установлен в нестандартный каталог, укажите его для чтения `apt.dat`:
+```bash
+export XPLANE_DIR="/путь/к/X-Plane 11"
+```
+
+Подробная шпаргалка по полётам и разбору ситуаций: [docs/RUN_INFERENCE_RU.md](docs/RUN_INFERENCE_RU.md).
 
 ---
 
-## Основные команды CLI
+## Команды CLI
 
 Единая точка входа: `python -m autopilot <команда> [опции]`.
 
 | Команда | Назначение |
 |---|---|
-| `tui` | Консольный интерфейс (по умолчанию) |
-| `web` | Веб-пульт управления обучением |
-| `infer` | Пульт «Пилот» в X-Plane (`http://127.0.0.1:1489`): Взлёт / Лететь / Посадить / Стоп, маршрут по точкам |
-| `fly` | Быстрый полёт в штатном симуляторе (без X-Plane) |
-| `train` | Обучение PPO без UI (`python -m autopilot train -h` для списка флагов) |
-| `eval` | Оценка чекпоинта на наборе целевых сценариев |
-| `bc` | Дообучение политики (Behavioral Cloning) по JSONL-логу из X-Plane |
+| `infer` | Веб-кокпит и роутер инференса для X-Plane 11 (`http://127.0.0.1:1489`) |
+| `mission` | CLI-диспетчер миссии (встроенный 6-DoF симулятор или прямой запуск в X-Plane) |
+| `bridge` | Низкоуровневый UDP-мост к X-Plane 11 (`--shadow` / `--control`) |
+| `fly` | Быстрый полёт goal-политики во встроенном симуляторе по задатчикам |
+| `train` | Обучение PPO (`python -m autopilot train -h`) |
+| `eval` | Оценка чекпоинта на наборе сценариев |
+| `bc` | Behavioral Cloning по JSONL-логу из X-Plane |
 | `compare` | Сравнение двух чекпоинтов на одинаковых Sim-to-Real сценариях |
-| `bench` | Стресс-бенчмарк посадки: PPO против классического PID-регулятора |
-| `plot` | Построение PNG-графиков полёта из JSONL-лога или eval-траектории |
-| `bridge` | UDP-мост к X-Plane 11 (`RREF` или `XPlaneConnect`, по умолчанию `--shadow`) |
-| `mission` | Диспетчер миссии (`Goal → ILS → Rollout`) для симулятора и X-Plane 11 |
-| `check` | Проверка PyTorch / CUDA перед обучением |
-| `test` | Запуск всех модульных тестов |
-| `sim` | Дымовой тест физики и среды |
+| `bench` | Бенчмарк посадки: PPO против классического PID |
+| `plot` | Построение PNG-графиков полёта из JSONL-лога |
+| `web` | Веб-пульт управления обучением |
+| `tui` | Консольный TUI-монитор |
+| `check` | Проверка PyTorch / CUDA |
+| `test` | Прогон всех модульных тестов |
 
-### Примеры использования
+### Автономная проверка миссии без X-Plane
 
 ```bash
-# Запуск обучения с этапа 1
-python -m autopilot train \
-  --run-name level_flight_v001 \
-  --device cuda:0 \
-  --start-stage 1 \
-  --total-timesteps 5000000
-
-# Оценка сохранённого чекпоинта
-python -m autopilot eval \
-  --checkpoint runs/level_flight_v001/checkpoints/latest.pt \
-  --stages 1 \
-  --num-envs 256 \
-  --device cuda:0
-
-# Подключение к X-Plane 11 через XPlaneConnect с живыми задатчиками
-python -m autopilot bridge --checkpoint models/cruise.pt --transport xpc --xpc-port 49009 --control --alt 1000 --ias 55 --hdg 67
+python -m autopilot mission \
+  --goal-checkpoint models/cruise.pt \
+  --ils-checkpoint models/ils_landing.pt \
+  --dist 4800 --lat 220 --hdg -25 --crosswind 3
 ```
 
 ---
@@ -121,55 +120,28 @@ python -m autopilot bridge --checkpoint models/cruise.pt --transport xpc --xpc-p
 ```text
 xplane-autopilot/
 ├── autopilot/
-│   ├── bridge/         # UDP-мост к X-Plane 11 (xplane.py) и диспетчер миссий (mission.py)
-│   ├── rl/             # PPO, BC, конфиги, прогноз весов, метрики, оценка, сравнение и графики
-│   ├── sim/            # 6-DoF физика, CUDA-ядро RK4, среды (goal, ils, takeoff) и sim2real
-│   ├── ui/             # Пульт полёта (infer.py), веб-пульт обучения (web.py, web_page.py) и TUI
-│   ├── check.py        # Диагностика PyTorch / CUDA
-│   └── cli.py          # Единая точка входа CLI
-├── docs/               # Подробная документация (см. docs/README.md)
-├── scripts/            # Вспомогательные bash/python-скрипты (установка, запуск, бенчмарки)
-├── tests/              # Модульные тесты (unittest)
-├── requirements.txt    # Зависимости Python (кроме PyTorch)
-├── train_gpu.py        # Скрипт запуска обучения на GPU
-└── evaluate.py         # Скрипт оценки
+│   ├── bridge/
+│   │   ├── router.py     # Единый in-process роутер 25 Гц (Standby / AP Master / SSE)
+│   │   ├── mission.py    # Конечный автомат фаз полёта (Takeoff → Cruise → ILS → Rollout)
+│   │   ├── runways.py    # Индекс и поиск ВПП из apt.dat X-Plane (с RAM- и gzip-кэшем)
+│   │   ├── trim.py       # Интегральная доводка курса и высоты
+│   │   └── xplane.py     # UDP-клиенты XPlaneConnect (GETD/DREF) и RREF/DREF
+│   ├── rl/               # PPO, BC, политики, метрики, оценка, графики, takeoff_pilot
+│   ├── sim/              # Векторизованная 6-DoF физика, CUDA-ядро RK4, среды обучения
+│   ├── ui/               # Веб-кокпит (infer.py, infer_page.py), пульт обучения (web.py) и TUI
+│   ├── check.py          # Диагностика PyTorch / CUDA
+│   └── cli.py            # Точка входа `python -m autopilot`
+├── docs/                 # Документация (см. docs/README.md)
+├── models/               # Финальные веса (не в git): takeoff.pt, cruise.pt, ils_landing.pt
+├── scripts/              # Утилиты установки и запуска (install_p100.sh, silence_xpc_log.sh и др.)
+├── tests/                # Модульные тесты (unittest)
+└── requirements.txt      # Зависимости Python (кроме PyTorch)
 ```
-
----
-
-## Диагностика обучения (ILS, этап 2)
-
-Быстрая проверка «почему этап не едет» без чтения логов:
-
-```bash
-# Оценка по этапам и причины терминации (ворота / коридор / крен / сваливание / тайм-лимит)
-python -m autopilot eval --checkpoint runs/<run>/checkpoints/best.pt --stages 1 2 --num-envs 192
-python scripts/diag_ils_s2.py --checkpoint runs/<run>/checkpoints/best.pt --stage 2
-```
-
-Что уже проверено на `runs/ils_v7_from_v1` (декабрь 2026):
-
-- на этапе 2 `success` = `survival` = 0.00, но `|gs| = 12 м` (допуск 18) и `|hdg| = 7–10°`
-  (порог 8°) — то есть заход по глиссаде сходится, а эпизод всё равно гибнет;
-- `scripts/diag_ils_s2.py` показал единственную причину: **крен 60.5° при жёстком
-  `max_roll_deg = 60`**, то есть политика сама загоняла себя в летальный крен на перехвате
-  LOC (штраф `w_bank_excess` был меньше штрафа за боковое смещение);
-- исправление: `w_bank_excess` 10 → 50 и `bank_turn_extra_deg` 20 → 30 (предел свободного
-  крена 40° вместо 30°), `REWARD_VERSION` 11;
-- при возобновлении с чекпоинта другой `REWARD_VERSION` нормировщик возврата больше **не
-  обнуляется** (`autopilot/rl/ppo.py`): обнуление давало преимущества в ~2000 раз больше
-  обычных, и политика разваливалась за 20 млн шагов (`s1: 1.00 → 0.00`);
-- `--separate-vf` при возобновлении обязателен, если чекпоинт обучался с ним: смена
-  архитектуры сбрасывает оптимизатор и голову критика;
-- `--mix-current 1.0` (100 % сред на новом этапе) забывает предыдущий этап за ~20 млн шагов —
-  для пробития этапа держите 0.5.
 
 ---
 
 ## Документация
 
-Подробные руководства находятся в каталоге [`docs/`](docs/README.md):
-
-- [Быстрый старт (RU)](docs/START_HERE_RU.md)
-- [Руководство пользователя](docs/MANUAL.md)
-- [Архитектура проекта (RU)](docs/ARCHITECTURE_RU.md)
+- [docs/RUN_INFERENCE_RU.md](docs/RUN_INFERENCE_RU.md) — шпаргалка по запуску ИИ-пилота в X-Plane 11
+- [docs/ARCHITECTURE_RU.md](docs/ARCHITECTURE_RU.md) — архитектура физики, обучения и моста
+- [docs/MANUAL.md](docs/MANUAL.md) — руководство по обучению и CLI

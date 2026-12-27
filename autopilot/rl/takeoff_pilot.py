@@ -121,6 +121,7 @@ class TakeoffPilot:
     def observation(self, si: Dict[str, Any], ctrl: Sequence[float]) -> torch.Tensor:
         return build_takeoff_observation(si, ctrl, self.cfg, self.dev)
 
+    @torch.inference_mode()
     def action(self, si: Dict[str, Any], ctrl: Optional[Sequence[float]] = None) -> List[float]:
         """Детерминированное действие политики взлёта для текущей телеметрии."""
         ctrl = si["ctrl"] if ctrl is None else ctrl

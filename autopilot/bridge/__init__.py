@@ -1,5 +1,6 @@
 """Мост взаимодействия с внешними авиасимуляторами (X-Plane 11: штатный UDP и плагин XPlaneConnect)."""
 
+from .router import AutopilotRouter
 from .xplane import (
     DATAREFS,
     XPC_PORT,
@@ -18,6 +19,7 @@ from .xplane import (
 )
 
 __all__ = [
+    "AutopilotRouter",
     "BridgeConfig",
     "DATAREFS",
     "XPC_PORT",

@@ -1,200 +1,264 @@
-"""tests/test_infer_router.py — «роутер» моделей пульта `autopilot infer` (:1489).
+"""tests/test_infer_router.py — тесты единого in-process роутера (`AutopilotRouter`)
+и веб-пульта `autopilot infer` (:1489).
 
-Проверяем: список моделей = ровно финальная тройка из `models/` (без мусора из `best/`,
-`checkpoints/`, `runs/`), канонические модели подставляются по умолчанию и в
-командной строке, режим без нужной модели отклоняется с понятной ошибкой, а курс и
-высота ВПП уходят в X-Plane не только во взлёте, но и в миссии (`control`/`shadow`).
+Проверяем:
+  * работа без подпроцессов и без файлового обмена (`infer_control.json` убран);
+  * режим Standby (живая телеметрия без захвата override) и тумблер AP MASTER ON/OFF;
+  * мгновенная смена задатчиков, режимов, ВПП и точек маршрута на лету;
+  * аварийный конверт отключает AP и возвращает в Standby, не роняя сервер;
+  * фиксированный размер буферов (логи, след) — защита от утечек памяти;
+  * HTTP API (`/api/status`, `/api/targets`, `/api/ap`, `/api/runways`, `/api/route`).
 """
 
 from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest import mock
+from urllib.request import Request, urlopen
 
-from autopilot.ui import infer
+from tests._torch import HAVE_ARRAY
+
+if HAVE_ARRAY:
+    from autopilot.bridge.mission import MissionConfig, MissionPhase, MissionPilot
+    from autopilot.bridge.router import ACTIONS, MODEL_ROLES, AutopilotRouter, parse_route_text
+    from autopilot.bridge.runways import RunwayEnd, search_runways
+    from autopilot.ui import infer
 
 
-class _FakeProc:
-    """Заглушка процесса вместо реального запуска моста/миссии."""
+class _FakeClient:
+    """Заглушка UDP-клиента X-Plane для детерминированных тестов роутера."""
 
-    def __init__(self, cmd, **kw):
-        self.cmd = [str(c) for c in cmd]
-        self.kw = kw
-        self.pid = 4242
+    def __init__(self, raw=None) -> None:
+        self.raw = raw or {
+            "h": 500.0,
+            "ias_kt": 90.0,
+            "vz": 0.0,
+            "phi_deg": 0.0,
+            "theta_deg": 2.0,
+            "p_dps": 0.0,
+            "q_dps": 0.0,
+            "r_dps": 0.0,
+            "beta_deg": 0.0,
+            "psi_deg": 284.0,
+            "mag_psi_deg": 270.0,
+            "ctrl_elev": 0.0,
+            "ctrl_ail": 0.0,
+            "ctrl_rud": 0.0,
+            "ctrl_thr": 0.6,
+            "local_x": 0.0,
+            "local_z": 4000.0,
+            "agl_m": 266.0,
+            "lat": 55.30241,
+            "lon": 61.59000,
+        }
+        self.override = False
+        self.brakes = 0.0
+        self.controls = []
+        self.closed = False
+
+    def subscribe(self, freq_hz: int = 25) -> None:
+        pass
 
     def poll(self):
-        return None
+        return dict(self.raw)
 
-    def send_signal(self, sig):
-        return None
+    def ready(self) -> bool:
+        return True
 
-    def wait(self, timeout=None):
-        return 0
+    def set_override(self, enabled: bool) -> None:
+        self.override = bool(enabled)
 
-    def kill(self):
-        return None
+    def send_controls(self, elev: float, ail: float, rud: float, thr_m11: float) -> None:
+        self.controls.append((elev, ail, rud, thr_m11))
+
+    def set_brakes(self, ratio: float) -> None:
+        self.brakes = float(ratio)
+
+    def close(self) -> None:
+        self.closed = True
 
 
-def _touch(path: Path, data: bytes = b"stub") -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+_SAMPLE_RWYS = [
+    RunwayEnd(icao="USCC", airport="Balandino", designator="27", lat=55.30241, lon=61.52791,
+              hdg_true_deg=283.6, length_m=3200.0, width_m=60.0, elev_m=234.0),
+    RunwayEnd(icao="USCC", airport="Balandino", designator="09", lat=55.30910, lon=61.47900,
+              hdg_true_deg=103.6, length_m=3200.0, width_m=60.0, elev_m=234.0),
+    RunwayEnd(icao="USSS", airport="Koltsovo", designator="26R", lat=56.74472, lon=60.82311,
+              hdg_true_deg=270.2, length_m=3009.0, width_m=45.0, elev_m=234.0),
+]
 
 
-class CkptListTests(unittest.TestCase):
-    def test_final_three_are_the_only_choices(self):
+@unittest.skipUnless(HAVE_ARRAY, "torch не установлен")
+class AutopilotRouterTests(unittest.TestCase):
+    def _make_router(self, tmp: str, raw=None, with_pilot: bool = True):
+        client = _FakeClient(raw)
+        router = AutopilotRouter(
+            root=Path(tmp),
+            client_factory=lambda *a, **kw: (client, "xpc"),
+            preload_models=False,
+        )
+        router._runways_pool = list(_SAMPLE_RWYS)
+        if with_pilot:
+            router.pilot = MissionPilot(None, None, MissionConfig())
+            router._models_loaded = True
+        return router, client
+
+    def test_standby_reads_telemetry_and_resolves_runway_without_override(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for rel in infer._MODEL_ROLES.values():
-                _touch(root / rel)
-            for junk in ("goal_best_07156.pt", "best/goal_best_07156.pt",
-                         "checkpoints/c1.pt", "runs/x/checkpoints/best.pt"):
-                _touch(root / junk)
-            got = infer._ckpt_list(root)
-            self.assertEqual(got["goal"], ["models/cruise.pt"])
-            self.assertEqual(got["ils"], ["models/ils_landing.pt"])
-            self.assertEqual(got["takeoff"], ["models/takeoff.pt"])
-            self.assertEqual(infer._model_defaults(root), {"goal": "models/cruise.pt",
-                                                           "ils": "models/ils_landing.pt",
-                                                           "takeoff": "models/takeoff.pt"})
+            router, client = self._make_router(tmp)
+            router.step_once()
+            snap = router.snapshot()
+            self.assertTrue(snap["connected"])
+            self.assertFalse(snap["ap_engaged"])
+            self.assertFalse(client.override)
+            self.assertEqual(len(client.controls), 0)
+            self.assertIsNotNone(snap["telemetry"])
+            self.assertEqual(snap["runway"]["ref"], "USCC/27")
+            self.assertGreaterEqual(len(snap["nearby_runways"]), 2)
+            router.close()
+            self.assertTrue(client.closed)
 
-    def test_legacy_fallback_without_models_dir(self):
+    def test_ap_master_toggle_and_live_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _touch(root / "goal_best_07156.pt")
-            _touch(root / "runs/ils_v7/checkpoints/best.pt")
-            _touch(root / "takeoff_v2.pt")
-            got = infer._ckpt_list(root)
-            self.assertIn("goal_best_07156.pt", got["goal"])
-            self.assertIn("runs/ils_v7/checkpoints/best.pt", got["ils"])
-            self.assertIn("takeoff_v2.pt", got["takeoff"])
-            self.assertEqual(infer._model_defaults(root), {"goal": "", "ils": "", "takeoff": ""})
-
-
-class StartCommandTests(unittest.TestCase):
-    def _app(self, tmp: str, roles=("goal", "ils", "takeoff")) -> infer.InferApp:
-        root = Path(tmp)
-        for role in roles:
-            _touch(root / infer._MODEL_ROLES[role])
-        return infer.InferApp(root)
-
-    def test_start_launches_one_mission_process_with_control_file(self):
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(infer.subprocess, "Popen", _FakeProc):
-            app = self._app(tmp)
-            res = app.start({"action": "takeoff", "alt": 1000, "ias": 46, "rwy": "usss/26r"})
+            router, client = self._make_router(tmp)
+            router.step_once()
+            res = router.command({"action": "fly", "alt": 900, "ias": 48, "hdg": 270})
             self.assertTrue(res["ok"], res)
-            self.assertIn(" mission ", f" {app.cmd} ")
-            self.assertIn("--xplane", app.cmd)
-            self.assertIn("--control", app.cmd)
-            self.assertIn("--control-file", app.cmd)
-            self.assertIn("--goal-checkpoint models/cruise.pt", app.cmd)
-            self.assertIn("--ils-checkpoint models/ils_landing.pt", app.cmd)
-            self.assertIn("--takeoff-checkpoint models/takeoff.pt", app.cmd)
-            self.assertIn("--rwy USSS/26R", app.cmd)
-            self.assertNotIn("--rwy-hdg", app.cmd)      # курс/высота ВПП не вводятся руками
-            self.assertNotIn("--rwy-elev", app.cmd)
-            self.assertNotIn("--dist", app.cmd)
-            self.assertNotIn("--crosswind", app.cmd)
-            # control-файл создан и содержит первую команду
-            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
-            self.assertEqual(ctrl["action"], "takeoff")
-            self.assertEqual(ctrl["seq"], 1)
-            self.assertIsNone(ctrl["hdg"])               # после отрыва курс — ось ВПП
-            self.assertEqual(ctrl["alt"], 1000.0)
+            self.assertTrue(router.ap_engaged)
+            self.assertTrue(client.override)
+            router.step_once()
+            self.assertGreater(len(client.controls), 0)
 
-    def test_no_rwy_flag_means_auto_runway_from_xplane(self):
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(infer.subprocess, "Popen", _FakeProc):
-            app = self._app(tmp)
-            res = app.start({"action": "fly", "alt": 900, "ias": 48, "hdg": 270})
-            self.assertTrue(res["ok"], res)
-            self.assertNotIn("--rwy ", app.cmd)
-            self.assertIn("--xpc-port 49009", app.cmd)
-            self.assertIn("--transport xpc", app.cmd)
+            # Смена задатчиков на лету
+            t_res = router.set_targets({"alt": 1200, "ias": 50})
+            self.assertTrue(t_res["ok"])
+            self.assertEqual(router.pilot.targets["alt"], 1200.0)
 
-    def test_sim_and_shadow_modes_are_gone(self):
-        """В пульте больше нет «миссий/симулятора»: только 4 команды X-Plane-пилота."""
-        self.assertEqual(set(infer._ACTIONS), {"takeoff", "fly", "land", "route"})
-        self.assertFalse(hasattr(infer, "_MODES"))
-        self.assertFalse(hasattr(infer, "_MODE_ROLES"))
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(infer.subprocess, "Popen", _FakeProc):
-            app = self._app(tmp)
-            res = app.start({"mode": "sim", "action": "sim"})
-            self.assertFalse(res["ok"])
-            self.assertIn("sim", res["error"])
+            # Переключение в посадку на лету без перезапуска
+            l_res = router.command({"action": "land"})
+            self.assertTrue(l_res["ok"])
+            self.assertEqual(router.pilot.phase, MissionPhase.TRANSIT)
 
-    def test_missing_models_are_rejected_with_readable_error(self):
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(infer.subprocess, "Popen", _FakeProc):
-            app = self._app(tmp, roles=("goal",))
-            res = app.start({"action": "land"})
-            self.assertFalse(res["ok"])
-            self.assertIn("models/ils_landing.pt", res["error"])
-            self.assertIn("models/takeoff.pt", res["error"])
-        with tempfile.TemporaryDirectory() as empty, \
-                mock.patch.object(infer.subprocess, "Popen", _FakeProc):
-            res = infer.InferApp(Path(empty)).start({"action": "fly"})
-            self.assertFalse(res["ok"])
-            self.assertIn("models/cruise.pt", res["error"])
+            # Отключение AP возвращает в Standby и снимает override
+            off = router.set_ap(False)
+            self.assertTrue(off["ok"])
+            self.assertFalse(router.ap_engaged)
+            self.assertFalse(client.override)
+            router.close()
 
-    def test_status_reports_control_and_defaults(self):
+    def test_runway_switch_and_search_on_the_fly(self):
         with tempfile.TemporaryDirectory() as tmp:
-            app = self._app(tmp)
-            st = app.status()
-            self.assertFalse(st["running"])
-            self.assertEqual(st["defaults"]["goal"], "models/cruise.pt")
-            self.assertEqual(st["checkpoints"]["takeoff"], ["models/takeoff.pt"])
-            self.assertIn("control", st)
-            self.assertEqual(st["targets"]["alt"], 1000.0)
+            router, _ = self._make_router(tmp)
+            router.step_once()
+            found = router.search_runways("koltsovo")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["ref"], "USSS/26R")
 
-    def test_action_command_increments_seq_and_writes_control(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            app = self._app(tmp)
-            res = app.action({"action": "land"})
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(res["seq"], 1)
-            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
-            self.assertEqual(ctrl["action"], "land")
-            res2 = app.action({"action": "fly", "alt": 700, "ias": 44, "hdg": 90})
-            self.assertEqual(res2["seq"], 2)
-            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
-            self.assertEqual(ctrl["action"], "fly")
-            self.assertEqual((ctrl["alt"], ctrl["ias"], ctrl["hdg"]), (700.0, 44.0, 90.0))
+            res = router.set_runway("USSS/26R")
+            self.assertTrue(res["ok"])
+            self.assertEqual(router.runway.ref, "USSS/26R")
+            self.assertFalse(router.snapshot()["runway"]["auto"])
 
-    def test_targets_update_does_not_bump_seq(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            app = self._app(tmp)
-            app.action({"action": "fly", "alt": 700})
-            res = app.set_targets({"alt": 750, "ias": 47})
-            self.assertTrue(res["ok"], res)
-            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
-            self.assertEqual(ctrl["seq"], 1)             # новой команды не было
-            self.assertEqual((ctrl["alt"], ctrl["ias"]), (750.0, 47.0))
-
-    def test_route_parsing_from_text(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            app = self._app(tmp)
-            res = app.action({"action": "route",
-                              "route": "56.7447, 60.7412, 600, 46\n# комментарий\n56.7300 60.7000"})
-            self.assertTrue(res["ok"], res)
-            ctrl = json.loads(app.control_path.read_text(encoding="utf-8"))
-            self.assertEqual(ctrl["route"], [[56.7447, 60.7412, 600.0, 46.0], [56.73, 60.70]])
-            self.assertEqual(ctrl["action"], "route")
-            bad = app.action({"action": "route", "route": "56.7447"})
+            bad = router.set_runway("ZZZZ/99")
             self.assertFalse(bad["ok"])
-            self.assertIn("широта", bad["error"])
-            empty = app.action({"action": "route", "route": "  \n "})
-            self.assertFalse(empty["ok"])
-            self.assertIn("пуст", empty["error"])
 
-    def test_unknown_action_rejected(self):
+            auto = router.set_runway("AUTO")
+            self.assertTrue(auto["ok"])
+            router.step_once()
+            self.assertEqual(router.runway.ref, "USCC/27")
+            router.close()
+
+    def test_safety_breach_disengages_ap_to_standby(self):
         with tempfile.TemporaryDirectory() as tmp:
-            app = self._app(tmp)
-            res = app.action({"action": "selfdestruct"})
-            self.assertFalse(res["ok"])
-            self.assertIn("selfdestruct", res["error"])
+            router, client = self._make_router(tmp)
+            router.step_once()
+            router.command({"action": "fly", "alt": 900, "ias": 46})
+            self.assertTrue(router.ap_engaged)
+            # Сваливание (IAS < 22 м/с -> 35 kt ~ 18 м/с)
+            client.raw["ias_kt"] = 35.0
+            router.step_once()
+            self.assertFalse(router.ap_engaged)
+            self.assertFalse(client.override)
+            self.assertIn("near stall", router.alert)
+            router.close()
 
+    def test_waypoint_click_and_route_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router, _ = self._make_router(tmp)
+            router.step_once()
+            wp = router.add_waypoint_local(-6000.0, 1500.0)
+            self.assertTrue(wp["ok"])
+            self.assertEqual(len(router.route_latlon), 1)
+            res = router.command({"action": "route"})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(router.pilot.phase, MissionPhase.TRANSIT)
+            router.close()
+
+    def test_bounded_buffers_prevent_memory_leaks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router, _ = self._make_router(tmp)
+            for i in range(500):
+                router._log(f"line {i}")
+            self.assertLessEqual(len(router._logs), 120)
+            router.close()
+
+    def test_missing_models_rejected_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router, _ = self._make_router(tmp, with_pilot=False)
+            res = router.command({"action": "fly"})
+            self.assertFalse(res["ok"])
+            for rel in MODEL_ROLES.values():
+                self.assertIn(rel, res["error"])
+            router.close()
+
+    def test_route_parsing_and_unknown_action(self):
+        pts = parse_route_text("56.7447, 60.7412, 600, 46\n# comment\n56.7300 60.7000")
+        self.assertEqual(pts, [[56.7447, 60.7412, 600.0, 46.0], [56.73, 60.7]])
+        with self.assertRaises(ValueError):
+            parse_route_text("56.7447")
+        with tempfile.TemporaryDirectory() as tmp:
+            router, _ = self._make_router(tmp)
+            res = router.command({"action": "selfdestruct"})
+            self.assertFalse(res["ok"])
+            self.assertEqual(set(ACTIONS), {"takeoff", "fly", "land", "route", "go_around", "hold"})
+            router.close()
+
+    def test_http_server_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = infer.create_server(host="127.0.0.1", port=0, root=Path(tmp),
+                                      start_router=False, preload_models=False)
+            srv.router._runways_pool = list(_SAMPLE_RWYS)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/api/status") as r:
+                    st = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(st["ap_engaged"])
+                self.assertEqual(st["phase"], "STANDBY")
+
+                with urlopen(f"http://127.0.0.1:{port}/api/runways?q=USCC") as r:
+                    rwys = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(rwys), 2)
+
+                req = Request(
+                    f"http://127.0.0.1:{port}/api/targets",
+                    data=json.dumps({"alt": 1500, "ias": 50}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req) as r:
+                    res = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["targets"]["alt"], 1500.0)
+            finally:
+                srv.shutdown()
+                srv.router.close()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

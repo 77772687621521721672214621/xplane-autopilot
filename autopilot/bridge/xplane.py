@@ -443,6 +443,18 @@ class XPlaneConnectClient:
         self.sock.sendto(pack_xpc_dref(entries, self.client_id), self.addr)
 
     def poll(self, max_packets: int = 16) -> Dict[str, float]:
+        # Сливаем возможные устаревшие пакеты из буфера ОС перед новым GETD-запросом,
+        # чтобы не отставать от симулятора при временных лагах.
+        prev_timeout = self.sock.gettimeout()
+        try:
+            self.sock.settimeout(0.0)
+            for _ in range(max_packets):
+                self.sock.recvfrom(4096)
+        except (BlockingIOError, socket.timeout, OSError):
+            pass
+        finally:
+            self.sock.settimeout(prev_timeout)
+
         try:
             self.sock.sendto(pack_xpc_getd(self.paths, self.client_id), self.addr)
         except OSError:
