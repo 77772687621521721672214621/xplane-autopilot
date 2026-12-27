@@ -183,6 +183,8 @@ class AutopilotRouter:
         self._nearby_runways: List[Dict[str, Any]] = []
         self._last_nearby_ts: float = 0.0
         self._runways_pool: Optional[List[RunwayEnd]] = None
+        #: Реальная высота полосы в меше X-Plane (может отличаться от apt.dat на 10-15 м).
+        self._calibrated_elev: Dict[str, float] = {}
 
         # --- Буферы фиксированного размера (защита от утечек памяти) ---
         self._logs: Deque[str] = deque(maxlen=120)
@@ -298,13 +300,14 @@ class AutopilotRouter:
     # ------------------------------------------------------------------ управление ВПП
     def _apply_runway_obj(self, rwy: RunwayEnd, decl_deg: float, src: str) -> None:
         hdg_mag = (rwy.hdg_true_deg + decl_deg) % 360.0
+        elev_m = self._calibrated_elev.get(rwy.ref, rwy.elev_m)
         self.runway = rwy
         self.frame = RunwayFrame.from_runway(rwy)
         self._rwy_resolved = True
         self._trail.clear()
         if self.pilot is not None:
-            self.pilot.set_runway(hdg_mag, rwy.elev_m)
-        self._log(f"полоса {rwy.ref} ({rwy.airport}): курс {hdg_mag:.1f}°M, порог {rwy.elev_m:.0f}м [{src}]")
+            self.pilot.set_runway(hdg_mag, elev_m)
+        self._log(f"полоса {rwy.ref} ({rwy.airport}): курс {hdg_mag:.1f}°M, порог {elev_m:.0f}м [{src}]")
 
     def _resolve_runway_if_needed(self, si: Dict[str, Any], agl: float, on_ground: bool) -> None:
         if self._rwy_resolved:
@@ -724,8 +727,18 @@ class AutopilotRouter:
                 want_hdg = (self.runway.hdg_true_deg + float(si["decl"]) / DEG) % 360.0
                 diff = abs(((want_hdg - self.pilot.cfg.rwy_heading_deg + 180.0) % 360.0) - 180.0)
                 if diff > 1.0:
-                    self.pilot.set_runway(want_hdg, self.runway.elev_m)
+                    elev_now = self._calibrated_elev.get(self.runway.ref, self.runway.elev_m)
+                    self.pilot.set_runway(want_hdg, elev_now)
                     self._log(f"уточнён магнитный курс ВПП {self.runway.ref}: {want_hdg:.1f}°M")
+            # Калибровка реальной высоты ВПП по мешу X-Plane, когда стоим на полосе
+            # (в apt.dat высота аэродрома может отличаться от торца на 10-15 м -> битая глиссада).
+            if on_ground and self.runway is not None and self.pilot is not None and "agl" in si:
+                real_elev = float(si["h"]) - agl
+                if abs(real_elev - float(self.pilot.cfg.rwy_elev_m)) > 1.5:
+                    old_elev = float(self.pilot.cfg.rwy_elev_m)
+                    self._calibrated_elev[self.runway.ref] = real_elev
+                    self.pilot.set_runway(self.pilot.cfg.rwy_heading_deg, real_elev)
+                    self._log(f"калибровка высоты ВПП {self.runway.ref} по X-Plane: {old_elev:.0f}м -> {real_elev:.1f}м")
 
             lat, lon = si.get("lat"), si.get("lon")
             if lat is not None and lon is not None:
@@ -764,7 +777,10 @@ class AutopilotRouter:
                 phase_str = phase.value
                 if phase_str != self._last_logged_phase:
                     self._last_logged_phase = phase_str
-                    self._log(f"фаза -> {phase_str}")
+                    extra = f" ({self.pilot.last_go_around_reason})" if (
+                        phase == MissionPhase.GO_AROUND and self.pilot.last_go_around_reason
+                    ) else ""
+                    self._log(f"фаза -> {phase_str}{extra}")
                 sent = list(self.smoother.update(cmd_raw[0], cmd_raw[1], cmd_raw[2], cmd_raw[3]))
                 self._client.send_controls(
                     sent[0], sent[1], sent[2],

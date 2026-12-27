@@ -96,6 +96,12 @@ class MissionConfig:
     touchdown_ias_ms: float = 36.0
     go_around_alt_m: float = 280.0
     enable_go_around: bool = True
+    #: Пороги ухода на второй круг + выдержка (debounce), чтобы одиночный тик или
+    #: расхождение высоты apt.dat с мешем X-Plane не срывали нормальную посадку.
+    go_around_loc_dot: float = 1.85
+    go_around_gs_dot: float = 1.95
+    go_around_bank_deg: float = 45.0
+    go_around_hold_steps: int = 20      # 0.8 с устойчивого отклонения при 25 Гц
     #: Страховочный слой поверх обученной политики взлёта: обученная сеть стартовала
     #: всегда по оси (|hdg| <= 8°, боковое смещение < 0.3 м), а в живом симуляторе полоса,
     #: ветер и точка старта дают снос. Добавка ограничена `assist_max`, поэтому поведение
@@ -344,6 +350,8 @@ class MissionPilot:
         self.blend_left = 0
         self.prev_cmd = [0.0, 0.0, 0.0, 0.0]
         self.go_around_count = 0
+        self._ga_bad_steps = 0
+        self.last_go_around_reason: str = ""
         self._trim_phase: Optional[MissionPhase] = None
         self.ils_int = 0.0
         self._prev_n: Optional[float] = None
@@ -553,15 +561,25 @@ class MissionPilot:
         if on_ground or (self.phase in (MissionPhase.ROLLOUT, MissionPhase.LANDED) and agl <= 1.0):
             self.phase = MissionPhase.LANDED if ias <= 5.0 else MissionPhase.ROLLOUT
         elif self.phase in (MissionPhase.ILS_APPROACH, MissionPhase.FLARE):
-            # Проверка критериев ухода на второй круг при сильном отклонении в ближней зоне.
-            # Отклонение по глиссаде проверяем только ДО выравнивания: у торца h_gs
-            # падает к нулю, и нормальный «вывешенный» самолёт на 2-3 м выше глиссады
-            # даёт |gs_dot| > 1.45 при полной шкале 0.7°, то есть уход на второй круг
-            # прямо на выравнивании (замер: calm_far, GO_AROUND на n=+125, e=18.8 м).
-            gs_dev = abs(gs_dot) > 1.45 and self.phase == MissionPhase.ILS_APPROACH
-            if c.enable_go_around and agl < 90.0 and dist_thr < 1500.0 and (abs(loc_dot) > 1.45 or gs_dev or abs(phi / DEG) > 35.0):
+            # Проверка критериев ухода на второй круг с выдержкой (debounce):
+            # одиночный тик или небольшое отклонение на короткой прямой не срывают посадку.
+            reasons: List[str] = []
+            if agl < 90.0 and dist_thr < 1500.0:
+                if abs(loc_dot) > float(c.go_around_loc_dot):
+                    reasons.append(f"LOC={loc_dot:+.2f}")
+                if self.phase == MissionPhase.ILS_APPROACH and abs(gs_dot) > float(c.go_around_gs_dot):
+                    reasons.append(f"GS={gs_dot:+.2f}")
+                if abs(phi / DEG) > float(c.go_around_bank_deg):
+                    reasons.append(f"bank={phi / DEG:+.0f}°")
+            if c.enable_go_around and reasons:
+                self._ga_bad_steps += 1
+            else:
+                self._ga_bad_steps = 0
+            if c.enable_go_around and self._ga_bad_steps >= max(1, int(c.go_around_hold_steps)):
                 self.phase = MissionPhase.GO_AROUND
                 self.go_around_count += 1
+                self.last_go_around_reason = ", ".join(reasons)
+                self._ga_bad_steps = 0
             elif agl <= 20.0:
                 self.phase = MissionPhase.FLARE
             else:

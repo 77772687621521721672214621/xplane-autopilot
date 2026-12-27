@@ -188,6 +188,25 @@ class AutopilotRouterTests(unittest.TestCase):
             self.assertIsNotNone(snap["telemetry"]["papi_pos"])
             router.close()
 
+    def test_ground_elevation_calibration_and_go_around_debounce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router, client = self._make_router(tmp)
+            # В apt.dat USCC/27 = 234 м, а реальный меш X-Plane на торце = 220.7 м
+            client.raw["h"] = 220.8
+            client.raw["agl_m"] = 0.1
+            router.step_once()
+            self.assertAlmostEqual(router.pilot.cfg.rwy_elev_m, 220.7, delta=0.2)
+            # Одиночный тик отклонения на ILS НЕ должен срывать посадку в GO_AROUND
+            router.pilot.phase = MissionPhase.ILS_APPROACH
+            phase = router.pilot.update_phase(-500.0, 350.0, 270.0, 4.7, 0.0, 42.0, False, agl=50.0)
+            self.assertEqual(phase, MissionPhase.ILS_APPROACH)
+            # Устойчивое отклонение (20 тиков) переводит в GO_AROUND с указанием причины
+            for _ in range(20):
+                phase = router.pilot.update_phase(-500.0, 350.0, 270.0, 4.7, 0.0, 42.0, False, agl=50.0)
+            self.assertEqual(phase, MissionPhase.GO_AROUND)
+            self.assertIn("LOC=", router.pilot.last_go_around_reason)
+            router.close()
+
     def test_waypoint_click_and_route_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             router, _ = self._make_router(tmp)
