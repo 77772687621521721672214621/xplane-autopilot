@@ -20,6 +20,7 @@ cli.py
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -31,6 +32,19 @@ def main(argv: Optional[List[str]] = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd = argv[0] if argv and not argv[0].startswith("-") else "tui"
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
+
+    # Для 25 Гц инференса на CPU: задаём лимит потоков OpenMP/OpenBLAS ДО `import torch`,
+    # иначе libgomp/OpenBLAS поднимают 12 потоков в активном spin-wait (~800% CPU).
+    if cmd in ("infer", "bridge"):
+        for var, val in (
+            ("OMP_NUM_THREADS", "1"),
+            ("OPENBLAS_NUM_THREADS", "1"),
+            ("MKL_NUM_THREADS", "1"),
+            ("NUMEXPR_NUM_THREADS", "1"),
+            ("OMP_WAIT_POLICY", "PASSIVE"),
+            ("GOMP_SPINCOUNT", "0"),
+        ):
+            os.environ.setdefault(var, val)
 
     if cmd in ("-h", "--help", "help") or (argv and argv[0] in ("-h", "--help")):
         print(USAGE)
