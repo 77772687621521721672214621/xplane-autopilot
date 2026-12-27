@@ -479,11 +479,25 @@ class AutopilotRouter:
                     return {"ok": False, "error": str(exc)}
 
             # Применяем режим к MissionPilot
+            on_ground_now = bool((self._last_telemetry or {}).get("on_ground", False))
             if act == "takeoff":
                 self.pilot.set_targets(self.targets["alt"], self.targets["ias"], None, switch=False)
                 self.pilot.arm_takeoff()
+                if self.pilot.takeoff is not None and self._last_si is not None:
+                    agl_now = float((self._last_telemetry or {}).get("agl", 0.0))
+                    if not self.pilot.takeoff.ready_to_engage(self._last_si, agl=agl_now):
+                        herr = self.pilot.takeoff.hdg_err_deg(float(self._last_si["psi"]))
+                        self._log(
+                            f"взлёт ждёт выравнивания: AGL={agl_now:.1f}м, IAS={self._last_si['ias']:.1f}м/с, "
+                            f"|курс−ВПП|={herr:.1f}° (нужно AGL≤2м, IAS≤8, Δкурс≤8°)"
+                        )
             elif act == "fly":
-                self.pilot.set_targets(self.targets["alt"], self.targets["ias"], self.targets["hdg"], switch=True)
+                if on_ground_now and self.pilot.takeoff is not None:
+                    self.pilot.set_targets(self.targets["alt"], self.targets["ias"], self.targets["hdg"], switch=False)
+                    self.pilot.arm_takeoff()
+                    self._log("самолёт на ВПП — сначала взлёт, затем набор по задатчикам")
+                else:
+                    self.pilot.set_targets(self.targets["alt"], self.targets["ias"], self.targets["hdg"], switch=True)
             elif act == "land":
                 self.pilot.request_landing()
             elif act == "go_around":
@@ -510,6 +524,9 @@ class AutopilotRouter:
                     pts.append((rn, re, float(ralt), float(rias)))
                 self.pilot.set_targets(self.targets["alt"], self.targets["ias"], self.targets["hdg"], switch=False)
                 self.pilot.set_route(pts)
+                if on_ground_now and self.pilot.takeoff is not None:
+                    self.pilot.arm_takeoff(keep_route=True)
+                    self._log("самолёт на ВПП — сначала взлёт, затем полёт по точкам")
 
             self.action_name = act
             self.alert = ""
@@ -662,6 +679,13 @@ class AutopilotRouter:
             agl = _agl(si, rwy_elev)
             on_ground = agl <= 1.5
             self._resolve_runway_if_needed(si, agl, on_ground)
+            # Если склонение пришло чуть позже первого кадра — синхронизируем магнитный курс ВПП.
+            if self.runway is not None and self.pilot is not None and "decl" in si:
+                want_hdg = (self.runway.hdg_true_deg + float(si["decl"]) / DEG) % 360.0
+                diff = abs(((want_hdg - self.pilot.cfg.rwy_heading_deg + 180.0) % 360.0) - 180.0)
+                if diff > 1.0:
+                    self.pilot.set_runway(want_hdg, self.runway.elev_m)
+                    self._log(f"уточнён магнитный курс ВПП {self.runway.ref}: {want_hdg:.1f}°M")
 
             lat, lon = si.get("lat"), si.get("lon")
             if lat is not None and lon is not None:

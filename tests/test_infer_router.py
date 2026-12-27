@@ -197,6 +197,41 @@ class AutopilotRouterTests(unittest.TestCase):
             self.assertEqual(router.pilot.phase, MissionPhase.TRANSIT)
             router.close()
 
+    def test_first_frame_zero_mag_psi_does_not_corrupt_runway_heading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router, client = self._make_router(tmp)
+            # Имитируем первый кадр загрузки X-Plane: psi=283.6, а mag_psi ещё 0.0 -> |decl| > 45°
+            client.raw["psi_deg"] = 283.6
+            client.raw["mag_psi_deg"] = 0.0
+            router.step_once()
+            self.assertAlmostEqual(router.pilot.cfg.rwy_heading_deg, 283.6, delta=0.2)
+            # Следующий кадр: пришло реальное mag_psi=269.4 -> decl=-14.2° -> курс ВПП уточнился
+            client.raw["mag_psi_deg"] = 269.4
+            router.step_once()
+            self.assertAlmostEqual(router.pilot.cfg.rwy_heading_deg, 269.4, delta=0.2)
+            router.close()
+
+    def test_route_on_ground_arms_takeoff_and_keeps_waypoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router, client = self._make_router(tmp)
+            from autopilot.rl.policy import ActorCriticNet
+            router.pilot = MissionPilot(None, None, MissionConfig(), takeoff_policy=ActorCriticNet(24, 4, (16,)))
+            client.raw["agl_m"] = 0.2
+            client.raw["ias_kt"] = 0.0
+            client.raw["psi_deg"] = 283.6
+            client.raw["mag_psi_deg"] = 269.4
+            router.step_once()
+            router.add_waypoint_local(-5000.0, 2000.0)
+            res = router.command({"action": "route"})
+            self.assertTrue(res["ok"], res)
+            self.assertIsNotNone(router.pilot._transit)
+            router.step_once()
+            self.assertEqual(router.pilot.phase, MissionPhase.TAKEOFF)
+            # После набора 120 м AGL взлёт передаёт управление прямо в TRANSIT (маршрут)
+            phase = router.pilot.update_phase(1000.0, 0.0, 400.0, 4.7, 0.0, 35.0, False, vz=3.0, agl=130.0)
+            self.assertEqual(phase, MissionPhase.TRANSIT)
+            router.close()
+
     def test_bounded_buffers_prevent_memory_leaks(self):
         with tempfile.TemporaryDirectory() as tmp:
             router, _ = self._make_router(tmp)

@@ -218,10 +218,11 @@ def xplane_raw_to_si(raw: Dict[str, float]) -> Dict[str, float]:
         si["lat"] = float(raw["lat"])
         si["lon"] = float(raw["lon"])
     if "mag_psi_deg" in raw and "psi_deg" in raw:
-        # Магнитное склонение ровно как его понимает X-Plane: `магнитный = истинный + decl`
-        # (на Урале decl ≈ +14.5°). Нужно, чтобы курс оси из `apt.dat` (истинный)
-        # перевести в магнитный для задатчиков и наблюдений политик.
-        si["decl"] = _wrap((float(raw["mag_psi_deg"]) - float(raw["psi_deg"])) * DEG)
+        # Магнитное склонение ровно как его понимает X-Plane: `магнитный = истинный + decl`.
+        # Отсекаем мусор первого кадра (когда один из датчиков ещё 0.0 и |decl| > 45°).
+        decl_rad = _wrap((float(raw["mag_psi_deg"]) - float(raw["psi_deg"])) * DEG)
+        if abs(decl_rad) <= 45.0 * DEG:
+            si["decl"] = decl_rad
     return si
 
 

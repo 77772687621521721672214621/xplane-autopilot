@@ -397,11 +397,12 @@ class MissionPilot:
         self.set_targets(alt, ias, round(hdg, 1), switch=True)
         return {"alt": alt, "ias": ias, "hdg": round(hdg, 1)}
 
-    def arm_takeoff(self) -> None:
+    def arm_takeoff(self, keep_route: bool = False) -> None:
         """Кнопка «Взлёт»: снова разрешаем политике взлёта включиться на ВПП."""
         self.takeoff_engaged = False
-        self._transit = None
-        self.route = []
+        if not keep_route:
+            self._transit = None
+            self.route = []
         self.landing = False
         self._extend_count = 0
         if self.phase != MissionPhase.TAKEOFF:
@@ -516,7 +517,7 @@ class MissionPilot:
             if self.phase == MissionPhase.TAKEOFF:
                 if not self.takeoff.should_handoff(si_min, agl=agl):
                     return self.phase
-                self.phase = MissionPhase.CRUISE
+                self.phase = MissionPhase.TRANSIT if self._transit is not None else MissionPhase.CRUISE
                 self.blend_left = c.blend_steps
                 self.trim.reset()
                 return self.phase
