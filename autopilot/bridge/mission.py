@@ -470,6 +470,32 @@ class MissionPilot:
             self.phase = MissionPhase.TRANSIT
             self.blend_left = self.cfg.blend_steps
 
+    def update_transit_targets(self, alt_m: Optional[float], ias_ms: Optional[float]) -> None:
+        """Обновляет крейсерскую высоту/скорость прямо во время полёта по маршруту (TRANSIT).
+
+        Последнюю точку подхода перед GATE при включённой автопосадке не поднимает выше профиля,
+        чтобы не сломать снижение к полосе.
+        """
+        if self.landing or self._transit is None:
+            return
+        n_t, e_t, h_t, v_t = self._transit
+        is_last = len(self.route) == 0
+        if not (is_last and self.auto_land):
+            new_h = float(alt_m) if alt_m is not None else h_t
+            new_v = float(ias_ms) if ias_ms is not None else v_t
+            self._transit = (n_t, e_t, new_h, new_v)
+        elif ias_ms is not None:
+            self._transit = (n_t, e_t, h_t, float(ias_ms))
+        if self.route:
+            end = len(self.route) - 1 if self.auto_land else len(self.route)
+            for idx in range(end):
+                rn, re, rh, rv = self.route[idx]
+                self.route[idx] = (
+                    rn, re,
+                    float(alt_m) if alt_m is not None else rh,
+                    float(ias_ms) if ias_ms is not None else rv,
+                )
+
     def request_landing(self) -> None:
         """Кнопка «Посадить»: переход на точку входа в створ -> ось/глиссада -> ILS -> посадка."""
         self.landing = True

@@ -508,13 +508,17 @@ class AutopilotRouter:
             self.pilot.set_route(pts, land_after=self.land_after_route)
 
     def set_targets(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        """Мгновенно обновляет задатчики ALT / IAS / HDG на лету (без сброса фазы)."""
+        """Мгновенно обновляет задатчики ALT / IAS / HDG на лету (включая крейсерскую высоту на маршруте)."""
         with self._lock:
             for k in ("alt", "ias", "hdg"):
                 if k in body:
                     self.targets[k] = _num(body[k])
-            if self.pilot is not None and self.action_name == "fly":
-                self.pilot.set_targets(self.targets["alt"], self.targets["ias"], self.targets["hdg"], switch=False)
+            if self.pilot is not None:
+                if self.action_name == "fly":
+                    self.pilot.set_targets(self.targets["alt"], self.targets["ias"], self.targets["hdg"], switch=False)
+                elif self.action_name == "route":
+                    self.pilot.update_transit_targets(self.targets["alt"], self.targets["ias"])
+            self._state_rev += 1
             return {"ok": True, "targets": dict(self.targets)}
 
     def set_route(self, route_data: Any) -> Dict[str, Any]:
@@ -746,13 +750,25 @@ class AutopilotRouter:
                 lon_p = (self._last_si or {}).get("lon")
                 d_km = (round(distance_m(lat_p, lon_p, self.dest_runway.lat, self.dest_runway.lon) / 1000.0, 1)
                         if (lat_p is not None and lon_p is not None) else None)
+                spd_ms = max(15.0, float((self._last_si or {}).get("ias", 45.0)))
+                eta_min = round((d_km * 1000.0 / spd_ms) / 60.0, 1) if d_km is not None else None
                 dest_info = {
                     "ref": self.dest_runway.ref,
                     "airport": self.dest_runway.airport,
                     "elev_m": round(self.dest_runway.elev_m, 0),
                     "length_m": round(self.dest_runway.length_m, 0),
                     "dist_km": d_km,
+                    "eta_min": eta_min,
                 }
+            wp_dist_km = None
+            wp_eta_min = None
+            if self.pilot is not None and self.pilot._transit is not None and self._last_telemetry is not None:
+                dn = self.pilot._transit[0] - float(self._last_telemetry.get("n_pos", 0.0))
+                de = self.pilot._transit[1] - float(self._last_telemetry.get("e_pos", 0.0))
+                d_m = math.hypot(dn, de)
+                wp_dist_km = round(d_m / 1000.0, 1)
+                spd_ms = max(15.0, float((self._last_si or {}).get("ias", 45.0)))
+                wp_eta_min = round((d_m / spd_ms) / 60.0, 1)
             # Локальные координаты маршрута для 2D-карты (если летим по маршруту — оставшиеся точки)
             route_local: List[List[float]] = []
             if self.ap_engaged and self.pilot is not None and self.pilot._transit is not None and not self.pilot.landing:
@@ -789,6 +805,8 @@ class AutopilotRouter:
                 "active_targets": dict(self.pilot.last_targets) if self.pilot is not None else {},
                 "runway": rwy_info,
                 "dest_runway": dest_info,
+                "wp_dist_km": wp_dist_km,
+                "wp_eta_min": wp_eta_min,
                 "nearby_runways": list(self._nearby_runways),
                 "route": list(self.route_latlon),
                 "route_local": route_local,

@@ -635,7 +635,8 @@ function render(s){
   if(s.dest_runway){
     $("destBox").style.display = "block";
     $("destTitle").textContent = `→ ${s.dest_runway.ref} · ${s.dest_runway.airport}`;
-    $("destSub").textContent = (s.dest_runway.dist_km !== null ? `${s.dest_runway.dist_km} км · ` : "") + `Порог ${s.dest_runway.elev_m}м · ${s.dest_runway.length_m}м`;
+    const eta = s.dest_runway.eta_min !== null && s.dest_runway.eta_min !== undefined ? ` · ETA ${s.dest_runway.eta_min} мин` : "";
+    $("destSub").textContent = (s.dest_runway.dist_km !== null ? `${s.dest_runway.dist_km} км${eta} · ` : "") + `Порог ${s.dest_runway.elev_m}м`;
   } else {
     $("destBox").style.display = "none";
   }
@@ -690,9 +691,11 @@ function render(s){
     papiBox.classList.remove("show");
   }
 
+  const wpTxt = s.wp_dist_km !== null && s.wp_dist_km !== undefined
+    ? ` · WP ${s.wp_dist_km} км (${s.wp_eta_min} мин)` : "";
   $("kDist").textContent = t.dist_thr !== undefined ? `${(t.dist_thr/1000).toFixed(2)} км` : "—";
   $("kLat").textContent = t.e_pos !== undefined ? `ось ${t.e_pos>=0?'+':''}${fmt(t.e_pos,1)} м (LOC ${fmt(t.loc_dot,2)})` : "ось —";
-  $("kGs").textContent = t.gs_err !== undefined ? `глиссада ${t.gs_err>=0?'+':''}${fmt(t.gs_err,1)} м` : "глиссада —";
+  $("kGs").textContent = (t.gs_err !== undefined ? `глиссада ${t.gs_err>=0?'+':''}${fmt(t.gs_err,1)} м` : "глиссада —") + wpTxt;
 
   setBar("bAil", "vAil", t.ail, false);
   setBar("bElev", "vElev", t.elev, false);
