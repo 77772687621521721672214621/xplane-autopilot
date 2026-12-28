@@ -110,16 +110,6 @@ class MissionConfig:
     assist_rud_gain: float = 1.2
     assist_ail_gain: float = 1.0
     assist_max: float = 0.35
-    #: Удержание осевой ВПП на разбеге (`on_ground=True`): у `takeoff.pt` есть
-    #: статический сдвиг РН (+0.60 вправо) из-за кинематической модели среды, что в
-    #: X-Plane выворачивает переднюю стойку вправо. На земле руление ведётся
-    #: ПД+И контуром по курсу оси и боковому смещению `e_pos`.
-    takeoff_ground_rud_kp: float = 1.6
-    takeoff_ground_rud_kd: float = 0.6
-    takeoff_ground_rud_ki: float = 0.25
-    takeoff_ground_lat_gain: float = 0.015
-    takeoff_ground_lat_max_deg: float = 12.0
-    takeoff_ground_rud_max: float = 0.45
     #: Интегральная доводка курса/высоты (см. `bridge/trim.py`): политика маршрута
     #: останавливается внутри допуска обучения (|ΔH| 6..10 м, |Δкурс| 2..4°), и на
     #: приборе это выглядит как «не доворачивает до заданного курса».
@@ -370,7 +360,6 @@ class MissionPilot:
         self.last_go_around_reason: str = ""
         self._trim_phase: Optional[MissionPhase] = None
         self.ils_int = 0.0
-        self._takeoff_rud_int = 0.0
         self._prev_n: Optional[float] = None
         self._prev_e: Optional[float] = None
         self._gtrack: Optional[float] = None
@@ -401,7 +390,6 @@ class MissionPilot:
             self.takeoff.cfg.rwy_elev_m = float(elev_m)
         self._reset_track()
         self.ils_int = 0.0
-        self._takeoff_rud_int = 0.0
         if self.landing and self.phase == MissionPhase.TRANSIT:
             self._transit = self._gate_target()
 
@@ -746,42 +734,17 @@ class MissionPilot:
         corr = max(-lim, min(lim, k * corr))
         return psi + corr
 
-    def _assist_takeoff(
-        self,
-        act: List[float],
-        si: Dict[str, Any],
-        e_pos: float = 0.0,
-        on_ground: bool = False,
-    ) -> List[float]:
-        """Удержание осевой ВПП на разбеге и крыльев/курса на начальном наборе.
+    def _assist_takeoff(self, act: List[float], si: Dict[str, Any]) -> List[float]:
+        """Ограниченная PD-доводка поверх политики: удержание оси ВПП и крыльев.
 
-        На земле (`on_ground=True`) заменяет РН и элероны чистым ПД+И контуром по
-        оси ВПП и боковому смещению `e_pos`, чтобы статический сдвиг сети (+0.60 РН)
-        не выворачивал переднюю стойку вправо. В воздухе оставляет ограниченную
-        доводку поверх политики в пределах `assist_max`.
+        Не переучивает модель и не меняет её команду больше чем на `assist_max` —
+        это «страховочный пилот», который гасит снос и раскачку на разбеге.
         """
         c = self.cfg
         limit = abs(float(c.assist_max))
-        rwy_rad = float(c.rwy_heading_deg) * DEG
+        hdg_err = ((float(c.rwy_heading_deg) * DEG - float(si["psi"]) + math.pi)
+                   % (2.0 * math.pi)) - math.pi
         out = list(act)
-        if on_ground:
-            lat_lim = math.radians(abs(float(c.takeoff_ground_lat_max_deg)))
-            lat_corr = max(-lat_lim, min(lat_lim, -float(c.takeoff_ground_lat_gain) * float(e_pos)))
-            psi_des = rwy_rad + lat_corr
-            hdg_err = ((psi_des - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
-            rmax = abs(float(c.takeoff_ground_rud_max))
-            if c.takeoff_ground_rud_ki > 0.0 and float(si.get("ias", 0.0)) > 2.0:
-                cap = 0.5 * rmax / c.takeoff_ground_rud_ki
-                self._takeoff_rud_int = max(-cap, min(cap, self._takeoff_rud_int + hdg_err * c.trim_dt))
-            rud = (c.takeoff_ground_rud_kp * hdg_err
-                   - c.takeoff_ground_rud_kd * float(si.get("r", 0.0))
-                   + c.takeoff_ground_rud_ki * self._takeoff_rud_int)
-            out[2] = max(-rmax, min(rmax, rud))
-            out[1] = max(-limit, min(limit, -c.assist_ail_gain * float(si["phi"])))
-            return out
-
-        self._takeoff_rud_int = 0.0
-        hdg_err = ((rwy_rad - float(si["psi"]) + math.pi) % (2.0 * math.pi)) - math.pi
         out[2] = max(-1.0, min(1.0, out[2] + max(-limit, min(limit, c.assist_rud_gain * hdg_err))))
         out[1] = max(-1.0, min(1.0, out[1] + max(-limit, min(limit, -c.assist_ail_gain * float(si["phi"])))))
         return out
@@ -804,13 +767,12 @@ class MissionPilot:
             # Смена фазы — новый контур: триммеры и оценка путевого угла с нуля.
             self.trim.reset()
             self._reset_track()
-            self._takeoff_rud_int = 0.0
             self._trim_phase = phase
 
         if phase == MissionPhase.TAKEOFF and self.takeoff is not None:
             raw_act = self.takeoff.action(si, si["ctrl"])
             if c.takeoff_assist:
-                raw_act = self._assist_takeoff(raw_act, si, e_pos=e_pos, on_ground=on_ground)
+                raw_act = self._assist_takeoff(raw_act, si)
         elif phase in (MissionPhase.CRUISE, MissionPhase.TRANSIT, MissionPhase.GO_AROUND):
             if phase == MissionPhase.GO_AROUND:
                 h_t, v_t, psi_t = c.rwy_elev_m + c.go_around_alt_m, 50.0, rwy_rad

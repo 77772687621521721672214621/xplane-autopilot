@@ -116,21 +116,6 @@ class MissionTakeoffPhaseTests(unittest.TestCase):
         self.assertLess(out[1], 0.0)
         self.assertLessEqual(abs(out[1]), self.pilot.cfg.assist_max + 1e-6)
 
-    def test_takeoff_ground_roll_eliminates_policy_rudder_bias_and_tracks_centerline(self):
-        self.pilot.cfg.takeoff_assist = True
-        # На земле по осевой: даже если сеть даёт +0.60 вправо (как takeoff.pt), стойка стоит ровно
-        out = self.pilot._assist_takeoff([0.5, 0.23, 0.60, 0.92], _si(psi=0.0, phi=0.0), e_pos=0.0, on_ground=True)
-        self.assertAlmostEqual(out[2], 0.0, places=5)
-        self.assertAlmostEqual(out[1], 0.0, places=5)
-        self.assertAlmostEqual(out[0], 0.5, places=5)
-        self.assertAlmostEqual(out[3], 0.92, places=5)
-        # Смещение вправо от осевой (e_pos = +5 м) -> подруливаем влево (rud < 0)
-        out_r = self.pilot._assist_takeoff([0.5, 0.23, 0.60, 0.92], _si(psi=0.0, phi=0.0), e_pos=5.0, on_ground=True)
-        self.assertLess(out_r[2], 0.0)
-        # Смещение влево (e_pos = -5 м) -> подруливаем вправо (rud > 0)
-        out_l = self.pilot._assist_takeoff([0.5, 0.23, 0.60, 0.92], _si(psi=0.0, phi=0.0), e_pos=-5.0, on_ground=True)
-        self.assertGreater(out_l[2], 0.0)
-
 
 if __name__ == "__main__":
     unittest.main()
