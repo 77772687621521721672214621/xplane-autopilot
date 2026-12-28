@@ -47,7 +47,7 @@ class PolicyTests(unittest.TestCase):
         _, ours, _, _, _ = self.net.get_action_and_value(self.obs, raw)
         ref = TransformedDistribution(Normal(mean, log_std.exp()), [TanhTransform(cache_size=0)])
         theirs = ref.log_prob(torch.tanh(raw)).sum(-1)
-        self.assertTrue(torch.allclose(ours, theirs, atol=2e-3), float((ours - theirs).abs().max()))
+        self.assertTrue(torch.allclose(ours, theirs, atol=2e-3), float((ours - theirs).abs().max().detach()))
 
     def test_numerical_stability_at_the_boundary(self):
         from autopilot.rl.policy import log_one_minus_tanh_sq
@@ -79,7 +79,7 @@ class PolicyTests(unittest.TestCase):
         from autopilot.rl.policy import log_one_minus_tanh_sq
         exact_mc = float((h_u + log_one_minus_tanh_sq(u).sum(-1)).mean().detach())
         _, _, ent, _, _ = self.net.get_action_and_value(obs)
-        self.assertAlmostEqual(float(ent.mean()), exact_mc, delta=0.05)
+        self.assertAlmostEqual(float(ent.mean().detach()), exact_mc, delta=0.05)
 
 
 @unittest.skipUnless(HAVE_TORCH, "PyTorch не установлен")

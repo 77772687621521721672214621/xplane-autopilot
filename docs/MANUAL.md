@@ -91,8 +91,9 @@ python -m autopilot train --run-name myrun --task goal --device cuda:0 --start-s
 # Продолжение обучения
 python -m autopilot train --run-name myrun --resume auto
 
-# Оценка чекпоинта
+# Оценка чекпоинта (задача goal/ils/takeoff определяется автоматически)
 python -m autopilot eval --checkpoint runs/myrun/checkpoints/latest.pt --stages 1 --num-envs 256
+python -m autopilot eval --checkpoint models/takeoff.pt --num-envs 64 --json-out eval_takeoff.json
 
 # Оценка в условиях задержки канала X-Plane (2 такта = 80 мс при 25 Гц)
 python -m autopilot eval --checkpoint runs/myrun/checkpoints/best.pt --stages 5 6 --eval-delay 2
@@ -186,9 +187,19 @@ python -m autopilot mission -h
 
 ---
 
-## 9. Графики обучения в веб-пульте
+## 9. Графики обучения и оценки
+
+![Оценка моделей по всем этапам](assets/stages_eval_summary.png)
+
+![Сводка прогресса обучения](assets/training_progression.png)
 
 ![Графики обучения p7_trim_0607](assets/p7_trim_training.png)
+
+График любого прогона можно построить офлайн из `metrics.jsonl`:
+
+```bash
+python -m autopilot plot --log runs/<name>/metrics.jsonl --out training.png
+```
 
 Во вкладке **Обучение** веб-пульта (`autopilot/ui/web_page.py`) отображаются 8 графиков по последним 200 апдейтам (и 100 точкам `eval`):
 

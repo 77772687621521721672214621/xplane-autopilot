@@ -10,7 +10,7 @@ cli.py
   train   обучение PPO без UI (все флаги: python -m autopilot train -h)
   bc      BC-тюнинг политики по JSONL-логу из X-Plane (--data/--checkpoint)
   compare сравнение двух чекпоинтов на одинаковых Sim-to-Real сценариях
-  plot    PNG-графики полёта из JSONL-лога моста или eval-траектории
+  plot    PNG-графики обучения (metrics.jsonl) или полёта (bridge/infer/eval)
   eval    оценка чекпоинта на наборе целевых сценариев
   mission единый диспетчер миссии (Goal -> ILS -> Rollout, симулятор и X-Plane 11)
   bench   стресс-бенчмарк посадки: PPO против классического PID-регулятора
@@ -37,7 +37,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     # Для 25 Гц инференса на CPU: задаём лимит потоков OpenMP/OpenBLAS ДО `import torch`,
     # иначе libgomp/OpenBLAS поднимают 12 потоков в активном spin-wait (~800% CPU).
-    if cmd in ("infer", "bridge"):
+    if cmd in ("infer", "bridge", "mission", "fly"):
         for var, val in (
             ("OMP_NUM_THREADS", "1"),
             ("OPENBLAS_NUM_THREADS", "1"),

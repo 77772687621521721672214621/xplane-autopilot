@@ -49,7 +49,9 @@ def configure_fp32_eager() -> None:
             torch.set_autocast_enabled("cuda", False)
         except TypeError:
             torch.set_autocast_enabled(False)
-    if hasattr(torch, "set_autocast_gpu_dtype"):
+    if hasattr(torch, "set_autocast_dtype"):
+        torch.set_autocast_dtype("cuda", torch.float32)
+    elif hasattr(torch, "set_autocast_gpu_dtype"):
         torch.set_autocast_gpu_dtype(torch.float32)
 
 

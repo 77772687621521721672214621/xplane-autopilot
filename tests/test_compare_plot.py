@@ -8,7 +8,7 @@ from tests._torch import HAVE_TORCH, torch
 
 if HAVE_TORCH:
     from autopilot.rl.compare import compare_checkpoints, make_scenarios
-    from autopilot.rl.plot import load_flight, plot_flight
+    from autopilot.rl.plot import is_training_log, load_flight, load_training_log, plot_auto, plot_flight, plot_training
     from autopilot.rl.policy import ActorCriticNet
 
 
@@ -77,6 +77,51 @@ class PlotParsingTests(unittest.TestCase):
             p.write_text("\n".join(json.dumps(r) for r in rows))
             out = Path(tmp) / "flight.png"
             plot_flight(str(p), str(out))
+            self.assertTrue(out.exists())
+            self.assertGreater(out.stat().st_size, 5000)
+
+    def test_load_router_jsonl_degrees_not_double_scaled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "infer_flight.jsonl"
+            rows = [
+                {"time": 1.0 + 0.04 * i, "step": i, "ap": True, "phase": "CRUISE",
+                 "telemetry": {"h": 1000.0, "h_ft": 3281.0, "ias": 46.0, "phi": 12.5, "theta": 3.0},
+                 "sent": [0.0, 0.1, 0.0, 0.65]}
+                for i in range(4)
+            ]
+            p.write_text("\n".join(json.dumps(r) for r in rows))
+            data = load_flight(str(p))
+            self.assertAlmostEqual(data["phi"][0], 12.5, places=3)
+            self.assertAlmostEqual(data["theta"][0], 3.0, places=3)
+
+    def test_training_metrics_jsonl_detection_and_plot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "metrics.jsonl"
+            rows = [
+                {"type": "train", "update": u, "step": u * 1024, "stage": 1,
+                 "ep_return": 100.0 + 10.0 * u, "alt_err_m": 20.0 - u, "hdg_err_deg": 10.0 - 0.5 * u,
+                 "spd_err_ms": 3.0, "entropy": -1.5 - 0.05 * u, "approx_kl": 0.005}
+                for u in range(1, 8)
+            ]
+            rows.append({
+                "type": "eval", "update": 4, "step": 4096, "stage": 1, "score": 0.65,
+                "results": {"1": {"success": 0.65}, "2": {"success": 0.40}},
+            })
+            rows.append({
+                "type": "eval", "update": 7, "step": 7168, "stage": 2, "score": 0.82,
+                "results": {"1": {"success": 0.90}, "2": {"success": 0.74}},
+            })
+            p.write_text("\n".join(json.dumps(r) for r in rows))
+            self.assertTrue(is_training_log(str(p)))
+            loaded = load_training_log(str(p))
+            self.assertEqual(len(loaded["train"]), 7)
+            self.assertEqual(len(loaded["evals"]), 2)
+            try:
+                import matplotlib  # noqa: F401
+            except ImportError:
+                self.skipTest("matplotlib не установлен")
+            out = Path(tmp) / "train.png"
+            plot_auto(str(p), str(out), title="Test Run")
             self.assertTrue(out.exists())
             self.assertGreater(out.stat().st_size, 5000)
 

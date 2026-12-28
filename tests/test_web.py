@@ -145,28 +145,34 @@ class WebControlPanelTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             _req(self.base + "/api/run/launch", "POST", {"values": {"run_name": "demo_run"}})
         self.assertEqual(ctx.exception.code, 409)
+        ctx.exception.close()
 
         # Старт с этапа 2 без allow_unvalidated_stage -> 400 ещё до запуска процесса
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             _req(self.base + "/api/run/launch", "POST", {"values": {"run_name": "new_bad_stage", "start_stage": 2}})
         self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
 
         # Неизвестный прогон -> 404, выход за пределы каталога или невалидная команда -> 400
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             _req(self.base + "/api/run/missing_run/state")
         self.assertEqual(ctx.exception.code, 404)
+        ctx.exception.close()
 
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             _req(self.base + "/api/run/demo_run/control", "POST", {"cmd": "reward", "name": "w_vz", "value": 999.0})
         self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
 
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             _req(self.base + "/api/run/demo_run/control", "POST", {"cmd": "load", "name": "../secret.pt"})
         self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
 
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             _req(self.base + "/api/run/demo_run/control", "POST", {"cmd": "flight_test", "name": "latest.pt", "alt_delta": float("nan")})
         self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
 
     def test_clean_tabs_and_checkpoint_listing(self):
         code, _, html = _req(self.base + "/")
@@ -236,6 +242,7 @@ class WebControlPanelTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             _req(self.base + "/api/bridge/start", "POST", {"checkpoint": "missing.pt"})
         self.assertEqual(ctx.exception.code, 404)
+        ctx.exception.close()
 
     def test_quick_eval_endpoint(self):
         from unittest.mock import patch

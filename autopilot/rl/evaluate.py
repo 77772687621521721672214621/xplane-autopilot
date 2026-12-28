@@ -453,8 +453,10 @@ def evaluate_stages(
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description="Оценка обученного чекпоинта на целевых сценариях.")
     ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--task", choices=("auto", "goal", "ils", "takeoff"), default="auto",
+                    help="задача (по умолчанию определяется автоматически по чекпоинту)")
     ap.add_argument("--num-envs", type=int, default=128)
-    ap.add_argument("--stages", type=int, nargs="*", default=list(range(1, NUM_STAGES + 1)))
+    ap.add_argument("--stages", type=int, nargs="*", default=None)
     ap.add_argument("--alt-delta", type=float, default=None)
     ap.add_argument("--spd-delta", type=float, default=0.0)
     ap.add_argument("--hdg-delta", type=float, default=0.0)
@@ -471,7 +473,29 @@ def main(argv=None) -> None:
     device = torch.device(args.device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     policy = ActorCriticNet.from_checkpoint(args.checkpoint, device)
 
-    is_ils = policy.obs_dim == ILS_OBS_DIM
+    task = args.task
+    if task == "auto":
+        ckpt_meta = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        ckpt_task = (ckpt_meta.get("args") or {}).get("task") if isinstance(ckpt_meta, dict) else None
+        if ckpt_task in ("goal", "ils", "takeoff"):
+            task = ckpt_task
+        else:
+            task = "ils" if policy.obs_dim == ILS_OBS_DIM else "goal"
+
+    is_ils = task == "ils"
+    is_takeoff = task == "takeoff"
+    if args.stages is None:
+        if is_ils:
+            from ..sim.ils_env import ILS_NUM_STAGES
+            stages = list(range(1, ILS_NUM_STAGES + 1))
+        elif is_takeoff:
+            from ..sim.takeoff_env import TAKEOFF_NUM_STAGES
+            stages = list(range(1, TAKEOFF_NUM_STAGES + 1))
+        else:
+            stages = list(range(1, NUM_STAGES + 1))
+    else:
+        stages = list(args.stages)
+
     if args.trajectory:
         if is_ils:
             from ..bridge.mission import simulate_mission_trajectory
@@ -487,6 +511,18 @@ def main(argv=None) -> None:
             print(text, flush=True)
         return
 
+    if is_takeoff:
+        from ..sim.takeoff_env import TakeoffEnvConfig, TakeoffFlightEnv, evaluate_takeoff
+        env = TakeoffFlightEnv(TakeoffEnvConfig(num_envs=args.num_envs, device=str(device)), seed=args.seed)
+        res = evaluate_takeoff(policy, env, stages=stages, seed=args.seed)
+        for s in stages:
+            m = res[s]
+            print(f"  takeoff s{s} | success={m['success']:.2f} "
+                  f"|alt|={m['alt_err_m']:.1f}m |spd|={m['spd_err_ms']:.2f} |hdg|={m['hdg_err_deg']:.1f}deg")
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps({"task": task, "results": {str(k): v for k, v in res.items()}}, indent=2))
+        return
+
     env = (
         ILSFlightEnv(ILSEnvConfig(num_envs=args.num_envs, device=str(device)), seed=args.seed)
         if is_ils else
@@ -497,9 +533,14 @@ def main(argv=None) -> None:
     if args.alt_delta is not None and not is_ils:
         goal = (args.alt_delta, args.spd_delta, args.hdg_delta)
         print(f"custom goal alt={goal[0]:+.0f} m, spd={goal[1]:+.1f} m/s, hdg={goal[2]:+.0f} deg")
-        print(run_goal(policy, env, goal, seed=args.seed, perturbed=args.perturbed))
+        m = run_goal(policy, env, goal, seed=args.seed, perturbed=args.perturbed)
+        print(m)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps({"task": task, "goal": goal, "result": m}, indent=2))
     else:
-        evaluate_stages(policy, env, args.stages, seed=args.seed, verbose=True, perturbed=args.perturbed)
+        res = evaluate_stages(policy, env, stages, seed=args.seed, verbose=True, perturbed=args.perturbed)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps({"task": task, "results": {str(k): v for k, v in res.items()}}, indent=2))
 
 
 if __name__ == "__main__":

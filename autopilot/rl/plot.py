@@ -1,11 +1,15 @@
 """
 plot.py
 =======
-PNG-графики полёта из данных моста X-Plane (`--record flight.jsonl`) или из
-eval-траектории (`autopilot eval --trajectory --json-out traj.json`).
+PNG-графики для двух типов логов (определяются автоматически):
+  1. Полёты: JSONL из моста X-Plane (`--record`), записи веб-кокпита (`● REC`) или
+     JSON-траектории (`autopilot eval --trajectory` / `autopilot mission --json-out`).
+  2. Обучение PPO: `runs/<name>/metrics.jsonl` (eval по этапам, награда, ошибки
+     трекинга, энтропия и `approx_kl`).
 
 Запуск:
     python -m autopilot plot --log flight.jsonl --out flight.png
+    python -m autopilot plot --log runs/myrun/metrics.jsonl --out training.png
 """
 
 from __future__ import annotations
@@ -91,8 +95,11 @@ def _from_bridge_jsonl(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         t.append(float(now) - t0)
         h.append(tel.get("h"))
         ias.append(tel.get("ias"))
-        phi.append(float(tel.get("phi", 0.0)) * RAD2DEG)
-        theta.append(float(tel.get("theta", 0.0)) * RAD2DEG)
+        # Роутер `infer` пишет phi/theta уже в градусах (есть h_ft/ap), а bridge --record — в радианах.
+        in_deg = ("ap" in r) or ("h_ft" in tel)
+        scale = 1.0 if in_deg else RAD2DEG
+        phi.append(float(tel.get("phi", 0.0)) * scale)
+        theta.append(float(tel.get("theta", 0.0)) * scale)
         sent = r.get("sent") or r.get("act") or [0, 0, 0, 0]
         elev.append(sent[0])
         ail.append(sent[1])
@@ -216,14 +223,175 @@ def plot_flight(log: str, out: str, title: Optional[str] = None, dpi: int = 140)
     return out
 
 
+def load_training_log(path: str) -> Dict[str, Any]:
+    """Читает `runs/<name>/metrics.jsonl` и разделяет записи `train` и `eval`."""
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    train: List[Dict[str, Any]] = []
+    evals: List[Dict[str, Any]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        kind = rec.get("type")
+        if kind == "train":
+            train.append(rec)
+        elif kind == "eval":
+            evals.append(rec)
+    if not train and not evals:
+        raise ValueError(f"no training/eval records in {path}")
+    return {"train": train, "evals": evals, "source": "PPO training metrics.jsonl"}
+
+
+def is_training_log(path: str) -> bool:
+    """Определяет, является ли JSONL-файл журналом обучения (`metrics.jsonl`)."""
+    try:
+        with Path(path).open("r", encoding="utf-8", errors="replace") as fp:
+            for _ in range(40):
+                line = fp.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if isinstance(rec, dict) and rec.get("type") in ("train", "eval", "event"):
+                    return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def plot_training(log: str, out: str, title: Optional[str] = None, dpi: int = 150) -> str:
+    """Строит 2×2 дашборд обучения PPO (eval по этапам, награда, ошибки, энтропия/KL)."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as exc:  # pragma: no cover - зависит от окружения
+        raise RuntimeError("matplotlib is required for plotting: pip install matplotlib") from exc
+
+    data = load_training_log(log)
+    train = data["train"]
+    evals = data["evals"]
+
+    bg = "#0b1120"
+    panel = "#111827"
+    grid_c = "#1e293b"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.2))
+    fig.patch.set_facecolor(bg)
+    ax_ev, ax_ret, ax_err, ax_ent = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
+
+    def _style(ax, ttl: str) -> None:
+        ax.set_facecolor(panel)
+        ax.set_title(ttl, color=fg, fontsize=11, pad=8)
+        ax.grid(True, ls="--", lw=0.6, color=grid_c, alpha=0.9)
+        ax.tick_params(colors=muted, labelsize=9)
+        for sp in ax.spines.values():
+            sp.set_color("#1f2937")
+
+    # 1. Eval score + per-stage success
+    _style(ax_ev, "Eval: общий score и этапы")
+    if evals:
+        ex = [float(r.get("update", r.get("step", i))) for i, r in enumerate(evals)]
+        ax_ev.plot(ex, _floats([r.get("score") for r in evals]), color="#22c55e", lw=2.4, label="score")
+        stage_keys = sorted(
+            {str(k) for r in evals for k in (r.get("results") or {}).keys()},
+            key=lambda s: int(s) if s.isdigit() else 999,
+        )
+        palette = ["#38bdf8", "#a78bfa", "#f472b6", "#fb923c", "#ef4444", "#2dd4bf", "#c084fc"]
+        for idx, sk in enumerate(stage_keys):
+            ys = [
+                (r.get("results") or {}).get(sk, {}).get("success")
+                if isinstance((r.get("results") or {}).get(sk), dict) else None
+                for r in evals
+            ]
+            ax_ev.plot(ex, _floats(ys), color=palette[idx % len(palette)], lw=1.4, label=f"s{sk}")
+        ax_ev.set_ylim(-0.03, 1.05)
+        ax_ev.legend(loc="best", fontsize=8.5, facecolor=panel, edgecolor="#334155", labelcolor=fg)
+    else:
+        ax_ev.text(0.5, 0.5, "нет записей eval", color=muted, ha="center", va="center", transform=ax_ev.transAxes)
+
+    # 2. Episode return
+    _style(ax_ret, "Награда за эпизод (ep_return)")
+    if train:
+        tx = [float(r.get("update", r.get("step", i))) for i, r in enumerate(train)]
+        rets = _floats([r.get("ep_return") for r in train])
+        if any(math.isfinite(v) for v in rets):
+            ax_ret.plot(tx, rets, color="#a78bfa", lw=1.6, label="ep_return")
+        else:
+            ax_ret.plot(tx, _floats([r.get("value_loss") for r in train]), color="#38bdf8", lw=1.6, label="value_loss")
+        ax_ret.legend(loc="best", fontsize=8.5, facecolor=panel, edgecolor="#334155", labelcolor=fg)
+
+    # 3. Tracking errors
+    _style(ax_err, "Ошибки трекинга (train)")
+    if train:
+        tx = [float(r.get("update", r.get("step", i))) for i, r in enumerate(train)]
+        alt_e = _floats([r.get("alt_err_m") for r in train])
+        hdg_e = _floats([r.get("hdg_err_deg") for r in train])
+        spd_e = _floats([r.get("spd_err_ms") for r in train])
+        plotted = False
+        if any(math.isfinite(v) for v in alt_e):
+            ax_err.plot(tx, alt_e, color="#22c55e", lw=1.5, label="ΔH (м)")
+            plotted = True
+        if any(math.isfinite(v) for v in hdg_e):
+            ax_err.plot(tx, hdg_e, color="#facc15", lw=1.5, label="ΔHDG (°)")
+            plotted = True
+        if any(math.isfinite(v) for v in spd_e):
+            ax_err.plot(tx, spd_e, color="#38bdf8", lw=1.3, ls="--", label="ΔV (м/с)")
+            plotted = True
+        if plotted:
+            ax_err.legend(loc="best", fontsize=8.5, facecolor=panel, edgecolor="#334155", labelcolor=fg)
+
+    # 4. Entropy & approx_kl
+    _style(ax_ent, "Энтропия и approx_kl")
+    if train:
+        tx = [float(r.get("update", r.get("step", i))) for i, r in enumerate(train)]
+        ent = _floats([r.get("entropy") for r in train])
+        kl = _floats([r.get("approx_kl") for r in train])
+        if any(math.isfinite(v) for v in ent):
+            ax_ent.plot(tx, ent, color="#4ade80", lw=1.5, label="entropy")
+        kl_ax = ax_ent.twinx()
+        kl_ax.tick_params(colors="#fb923c", labelsize=9)
+        for sp in kl_ax.spines.values():
+            sp.set_color("#1f2937")
+        if any(math.isfinite(v) for v in kl):
+            kl_ax.plot(tx, kl, color="#f97316", lw=1.1, alpha=0.85, label="approx_kl")
+
+    if title:
+        fig.suptitle(title, color=fg, fontsize=13, y=0.98)
+    fig.tight_layout(rect=(0, 0, 1, 0.96 if title else 1.0))
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=dpi, facecolor=bg)
+    plt.close(fig)
+    print(f"[plot] train={len(train)} eval={len(evals)} -> {out}", flush=True)
+    return out
+
+
+def plot_auto(log: str, out: str, title: Optional[str] = None, dpi: int = 140) -> str:
+    """Автоматически выбирает график обучения (`metrics.jsonl`) или полёта."""
+    if is_training_log(log):
+        return plot_training(log, out, title=title, dpi=dpi)
+    return plot_flight(log, out, title=title, dpi=dpi)
+
+
 def main(argv: Optional[List[str]] = None) -> None:
-    ap = argparse.ArgumentParser(prog="autopilot plot", description="PNG-графики телеметрии полёта.")
-    ap.add_argument("--log", required=True, help="JSONL из bridge --record или JSON eval-траектории")
+    ap = argparse.ArgumentParser(prog="autopilot plot",
+                                 description="PNG-графики обучения (metrics.jsonl) или телеметрии полёта.")
+    ap.add_argument("--log", required=True, help="metrics.jsonl обучения, JSONL полёта или JSON траектории")
     ap.add_argument("--out", default="flight.png", help="путь PNG (по умолчанию flight.png)")
     ap.add_argument("--title", default=None)
     ap.add_argument("--dpi", type=int, default=140)
     args = ap.parse_args(argv)
-    plot_flight(args.log, args.out, title=args.title, dpi=args.dpi)
+    plot_auto(args.log, args.out, title=args.title, dpi=args.dpi)
 
 
 if __name__ == "__main__":
